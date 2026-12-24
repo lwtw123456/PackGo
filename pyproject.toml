@@ -31,6 +31,11 @@ dependencies = []
 [project.scripts]
 packgo = "packgo.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/lwtw123456/PackGo"
+Repository = "https://github.com/lwtw123456/PackGo"
+Issues = "https://github.com/lwtw123456/PackGo/issues"
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 include-package-data = true
