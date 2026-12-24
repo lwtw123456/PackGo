@@ -1,0 +1,3268 @@
+# packgo_pack.py - 打包核心：解析 import 依赖、复制运行时与第三方库、裁剪并生成 PackGo 输出目录。
+
+import argparse
+import ast
+import csv
+import glob
+import json
+import os
+import platform
+import posixpath
+import re
+import shutil
+import site
+import struct
+import subprocess
+import sys
+import sysconfig
+import zipfile
+
+RUNTIME_HEALTH_TARGETS = (
+    "json", "random", "decimal", "hashlib", "uuid", "statistics",
+    "bz2", "lzma", "zipfile", "sqlite3", "ssl", "ctypes", "zlib",
+    "xml.etree.ElementTree", "multiprocessing", "asyncio", "threading",
+)
+
+SKIP_LIB_TOP = {"site-packages", "test", "tests", "idlelib", "turtledemo",
+                "ensurepip", "venv", "__pycache__"}
+
+
+def _apply_icon(exe, icon, helper):
+    if not helper:
+        if icon is None:
+            return
+        raise RuntimeError("packgo_pack.exe not found for --icon")
+    if not os.path.isfile(helper):
+        raise RuntimeError("packgo_pack.exe not found for --icon: %s" % helper)
+    command = [helper, "--set-icon", exe]
+    if icon is not None:
+        command.append(icon)
+    try:
+        completed = subprocess.run(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False)
+    except OSError as exc:
+        raise RuntimeError("cannot run icon helper: %s" % exc)
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", "replace").strip()
+        if not detail:
+            detail = completed.stdout.decode("utf-8", "replace").strip()
+        if not detail:
+            detail = "helper exited with code %d" % completed.returncode
+        raise RuntimeError("icon update failed: %s" % detail)
+
+
+def _set_require_admin(exe, helper):
+    if not helper or not os.path.isfile(helper):
+        raise RuntimeError("packgo_pack.exe not found for --require-admin")
+    command = [helper, "--set-require-admin", exe]
+    try:
+        completed = subprocess.run(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False)
+    except OSError as exc:
+        raise RuntimeError("cannot run require-admin helper: %s" % exc)
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", "replace").strip()
+        if not detail:
+            detail = completed.stdout.decode("utf-8", "replace").strip()
+        if not detail:
+            detail = "helper exited with code %d" % completed.returncode
+        raise RuntimeError("require-admin update failed: %s" % detail)
+
+
+STRIP_TEST_DIRS = {"tests", "test", "testdata", "test_data", "tests_data",
+                   "__tests__"}
+STRIP_DEV_DIRS = {"include", "headers", "docs", "examples", "samples",
+                  "demos", "benchmarks"}
+STRIP_DEV_SUFFIXES = (".lib", ".exp", ".pdb")
+
+
+def strip_payload(rel):
+    parts = [p for p in rel.replace("\\", "/").split("/") if p]
+    for part in parts[:-1]:
+        lower = part.lower()
+        if lower.endswith(".dist-info"):
+            return True
+        if lower in STRIP_TEST_DIRS or lower in STRIP_DEV_DIRS:
+            return True
+    return bool(parts) and parts[-1].lower().endswith(STRIP_DEV_SUFFIXES)
+
+
+PYQT5_DIST_NAMES = {"pyqt5", "pyqt5-qt5", "pyqt5-sip"}
+PYQT5_QML_MODULES = {"QtQml", "QtQuick", "QtQuickWidgets", "QtQuick3D",
+                     "QtQuickControls2", "QtQuickLayouts", "QtQuickParticles",
+                     "QtQuickShapes", "QtQuickTimeline"}
+PYQT6_DIST_NAMES = {"pyqt6", "pyqt6-qt6", "pyqt6-sip", "pyqt6-charts",
+                    "pyqt6-charts-qt6", "pyqt6-webengine", "pyqt6-webengine-qt6"}
+PYQT6_QML_MODULES = {"QtQml", "QtQuick", "QtQuickWidgets", "QtQuick3D",
+                     "QtQuickControls2", "QtQuickLayouts", "QtQuickParticles",
+                     "QtQuickShapes", "QtQuickTimeline", "QtQuickTest"}
+PYQT6_QML_EXTRA = {
+    "QtCharts": "QtCharts",
+    "QtMultimedia": "QtMultimedia",
+    "QtMultimediaWidgets": "QtMultimedia",
+    "QtPositioning": "QtPositioning",
+    "QtQuick3D": "QtQuick3D",
+    "QtRemoteObjects": "QtRemoteObjects",
+    "QtSensors": "QtSensors",
+    "QtTextToSpeech": "QtTextToSpeech",
+    "QtWebChannel": "QtWebChannel",
+    "QtWebSockets": "QtWebSockets",
+}
+NICEGUI_DIST_NAMES = {"nicegui"}
+OPENCV_DIST_NAMES = {
+    "opencv-python", "opencv-python-headless",
+    "opencv-contrib-python", "opencv-contrib-python-headless",
+}
+ONNXRUNTIME_DIST_NAMES = {
+    "onnxruntime", "onnxruntime-gpu", "onnxruntime-directml",
+    "onnxruntime-openvino", "onnxruntime-cann",
+}
+SCIPY_DIST_NAMES = {"scipy"}
+PYWIN32_DIST_NAMES = {"pywin32"}
+ONNX_PROVIDER_FILES = {
+    "CUDAExecutionProvider": "onnxruntime_providers_cuda.dll",
+    "TensorrtExecutionProvider": "onnxruntime_providers_tensorrt.dll",
+    "DmlExecutionProvider": "onnxruntime_providers_dml.dll",
+    "OpenVINOExecutionProvider": "onnxruntime_providers_openvino.dll",
+    "ROCMExecutionProvider": "onnxruntime_providers_rocm.dll",
+    "MIGraphXExecutionProvider": "onnxruntime_providers_migraphx.dll",
+    "QNNExecutionProvider": "onnxruntime_providers_qnn.dll",
+    "VSINPUExecutionProvider": "onnxruntime_providers_vsinpu.dll",
+    "CoreMLExecutionProvider": "onnxruntime_providers_coreml.dll",
+}
+NICEGUI_OPTIONAL_ELEMENTS = {
+    "aggrid", "anywidget", "codemirror", "echart", "joystick",
+    "json_editor", "leaflet", "mermaid", "plotly", "scene",
+    "sortable", "uplot", "xterm",
+}
+
+
+def resolve_qml_module(qml_dir, module):
+    rel = module.replace(".", "/")
+    parts = rel.split("/")
+    candidates = [rel]
+    if len(parts) > 1:
+        candidates.append("/".join(parts[:-1] + [parts[-1] + ".2"]))
+    candidates.append(parts[0] + ".2")
+    for candidate in candidates:
+        base = os.path.join(qml_dir, *candidate.split("/"))
+        if os.path.isfile(os.path.join(base, "qmldir")):
+            return candidate
+    return None
+
+
+def qml_allowed_path(sub, plan):
+    sub = sub.replace("\\", "/")
+    for root in plan.get("qml_bare", ()):
+        if sub == root:
+            return True
+        if sub.startswith(root + "/") and "/" not in sub[len(root) + 1:]:
+            return True
+    for root in plan.get("qml_roots", ()):
+        if sub == root or sub.startswith(root + "/"):
+            return True
+    return False
+
+
+def is_pyqt5_dist(dist):
+    return norm_dist(dist.name) in PYQT5_DIST_NAMES
+
+
+def is_pyqt6_dist(dist):
+    return norm_dist(dist.name) in PYQT6_DIST_NAMES
+
+
+def is_nicegui_dist(dist):
+    return norm_dist(dist.name) in NICEGUI_DIST_NAMES
+
+
+def pe_imports(path):
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return set()
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return set()
+    try:
+        pe = struct.unpack_from("<I", data, 0x3c)[0]
+        if pe + 24 > len(data) or data[pe:pe + 4] != b"PE\0\0":
+            return set()
+        coff = pe + 4
+        num_sections = struct.unpack_from("<H", data, coff + 2)[0]
+        opt_size = struct.unpack_from("<H", data, coff + 16)[0]
+        opt = coff + 20
+        magic = struct.unpack_from("<H", data, opt)[0]
+        if magic == 0x20b:
+            directories = opt + 112
+        elif magic == 0x10b:
+            directories = opt + 96
+        else:
+            return set()
+        import_rva = struct.unpack_from("<I", data, directories + 8)[0]
+        if not import_rva:
+            return set()
+
+        sections = []
+        section = opt + opt_size
+        for _ in range(num_sections):
+            if section + 40 > len(data):
+                break
+            virtual_size, virtual_addr, raw_size, raw_ptr = struct.unpack_from(
+                "<IIII", data, section + 8)
+            sections.append((virtual_addr, max(virtual_size, raw_size), raw_ptr))
+            section += 40
+
+        def offset(rva):
+            for virtual_addr, size, raw_ptr in sections:
+                if virtual_addr <= rva < virtual_addr + size:
+                    return raw_ptr + (rva - virtual_addr)
+            return None
+
+        names = set()
+        entry = offset(import_rva)
+        if entry is None:
+            return names
+        while entry + 20 <= len(data):
+            original, _stamp, _chain, name_rva, _thunk = struct.unpack_from(
+                "<IIIII", data, entry)
+            if not (original or name_rva or _thunk):
+                break
+            name_offset = offset(name_rva) if name_rva else None
+            if name_offset is None:
+                break
+            end = data.find(b"\0", name_offset)
+            if end < 0:
+                break
+            name = data[name_offset:end].decode("ascii", "ignore").lower()
+            if name:
+                names.add(name)
+            entry += 20
+        return names
+    except (struct.error, ValueError):
+        return set()
+
+
+def pyd_module_refs(path, prefix):
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return set()
+    pattern = re.escape(prefix.encode()) + rb"\.([A-Za-z_][A-Za-z0-9_]*)"
+    return {match.group(1).decode("ascii") for match in re.finditer(pattern, data)}
+
+
+def pyqt5_stub_imports(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            tree = ast.parse(handle.read(), filename=path)
+    except (OSError, SyntaxError):
+        return None
+    deps = set()
+    for node in tree.body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            break
+        if isinstance(node, ast.ImportFrom):
+            if node.module == "PyQt5":
+                for alias in node.names:
+                    deps.add(alias.name)
+            elif node.module and node.module.startswith("PyQt5."):
+                deps.add(node.module.split(".", 1)[1].split(".")[0])
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("PyQt5."):
+                    deps.add(alias.name.split(".", 1)[1].split(".")[0])
+    return deps
+
+
+def build_pyqt5_plan(env, used_modules):
+    dist = env.by_name.get("pyqt5")
+    if dist is None:
+        return {"full": True, "reason": "PyQt5 distribution not found"}
+    root = os.path.join(dist.site_root, "PyQt5")
+    qt_root = os.path.join(root, "Qt5")
+    if not os.path.isdir(root) or not os.path.isdir(qt_root):
+        return {"full": True, "reason": "PyQt5/Qt5 not found"}
+
+    bases = set()
+    for dotted in used_modules:
+        if dotted == "PyQt5":
+            bases.add("")
+        elif dotted.startswith("PyQt5."):
+            bases.add(dotted.split(".", 1)[1].split(".")[0])
+    bases.discard("")
+    if not bases:
+        return {"full": True, "reason": "only PyQt5 was imported"}
+    qml = any(base in PYQT5_QML_MODULES for base in bases)
+
+    available = {name[:-4] for name in os.listdir(root)
+                 if name.lower().endswith(".pyd")}
+    qml_roots = set()
+    qml_bare = set()
+    if qml:
+        qml_dir = os.path.join(qt_root, "qml")
+        qml_bare.add("QtQuick.2")
+        if os.path.isdir(os.path.join(qml_dir, "QtQml")):
+            qml_roots.add("QtQml")
+        for module in scan_qml_imports(env.script_dir):
+            resolved = resolve_qml_module(qml_dir, module)
+            if module == "QtQuick":
+                qml_bare.add("QtQuick.2")
+                continue
+            if module == "QtQuick.Controls" or module.startswith("QtQuick.Controls."):
+                qml_bare.add("QtQuick/Controls.2")
+                for extra in ("QtQuick/Templates.2", "QtQuick/Window.2",
+                              "QtQuick/Controls.2/Fusion"):
+                    if os.path.isdir(os.path.join(qml_dir, *extra.split("/"))):
+                        qml_roots.add(extra)
+                continue
+            if resolved:
+                qml_roots.add(resolved)
+        if "QtQuick" in bases or "QtQuickWidgets" in bases:
+            qml_bare.add("QtQuick.2")
+        for base in bases:
+            if base == "QtQuick3D":
+                qml_roots.add("QtQuick3D")
+
+    roots = set()
+    sip = True
+    uic = False
+    tools = False
+    for base in bases:
+        if base == "uic":
+            uic = True
+            roots.update({"QtCore", "QtGui", "QtWidgets"})
+        elif base == "sip":
+            sip = True
+        elif base in ("pyrcc_main", "pylupdate_main"):
+            tools = True
+            roots.add("QtCore")
+        elif base in available:
+            roots.add(base)
+        else:
+            return {"full": True, "reason": "unsupported PyQt5 module: " + base}
+
+    selected = set()
+    queue = list(roots)
+    while queue:
+        tail = queue.pop(0)
+        if tail in selected:
+            continue
+        pyd_path = os.path.join(root, tail + ".pyd")
+        if not os.path.isfile(pyd_path):
+            continue
+        selected.add(tail)
+        deps = pyqt5_stub_imports(os.path.join(root, tail + ".pyi"))
+        if deps is None:
+            if tail not in ("Qt", "pyrcc", "pylupdate"):
+                return {"full": True,
+                        "reason": "missing PyQt5 stub for " + tail}
+            continue
+        for dep in deps:
+            if dep == "sip":
+                sip = True
+            elif dep in available and dep not in selected:
+                queue.append(dep)
+        for dep in pyd_module_refs(pyd_path, "PyQt5"):
+            if dep == "sip":
+                sip = True
+            elif dep in available and dep not in selected:
+                queue.append(dep)
+
+    pyd_files = {tail + ".pyd" for tail in selected}
+    if sip:
+        for name in os.listdir(root):
+            if name.lower().startswith("sip.") and name.lower().endswith(".pyd"):
+                pyd_files.add(name)
+
+    qt_bin = os.path.join(qt_root, "bin")
+    qt_libs = {}
+    if os.path.isdir(qt_bin):
+        for name in os.listdir(qt_bin):
+            if name.lower().endswith(".dll"):
+                qt_libs[name.lower()] = name
+
+    dll_queue = []
+    for name in pyd_files:
+        for dep in pe_imports(os.path.join(root, name)):
+            if dep in qt_libs:
+                dll_queue.append(qt_libs[dep])
+
+    plugins = set()
+
+    def add_plugin(rel):
+        source = os.path.join(qt_root, "plugins", *rel.split("/"))
+        if os.path.isfile(source):
+            plugins.add(rel)
+
+    def add_plugin_dir(rel):
+        source = os.path.join(qt_root, "plugins", rel)
+        if os.path.isdir(source):
+            for name in os.listdir(source):
+                if name.lower().endswith(".dll"):
+                    add_plugin(rel + "/" + name)
+
+    if "QtGui" in selected or "QtWidgets" in selected:
+        add_plugin("platforms/qwindows.dll")
+        add_plugin("imageformats/qico.dll")
+        add_plugin("imageformats/qjpeg.dll")
+        add_plugin("imageformats/qsvg.dll")
+    if "QtWidgets" in selected:
+        add_plugin("styles/qwindowsvistastyle.dll")
+    if "QtSvg" in selected:
+        add_plugin("imageformats/qsvg.dll")
+        add_plugin("iconengines/qsvgicon.dll")
+    if "QtNetwork" in selected:
+        add_plugin("bearer/qgenericbearer.dll")
+    if "QtPrintSupport" in selected:
+        add_plugin("printsupport/windowsprintersupport.dll")
+    if "QtSql" in selected:
+        add_plugin("sqldrivers/qsqlite.dll")
+    if "QtMultimedia" in selected or "QtMultimediaWidgets" in selected:
+        add_plugin_dir("audio")
+        add_plugin_dir("mediaservice")
+    if "QtSensors" in selected:
+        add_plugin_dir("sensors")
+        add_plugin_dir("sensorgestures")
+    if "QtPositioning" in selected:
+        add_plugin_dir("position")
+    if "QtLocation" in selected:
+        add_plugin_dir("geoservices")
+    if "QtTextToSpeech" in selected:
+        add_plugin_dir("texttospeech")
+
+    for rel in sorted(plugins):
+        source = os.path.join(qt_root, "plugins", *rel.split("/"))
+        for dep in pe_imports(source):
+            if dep in qt_libs:
+                dll_queue.append(qt_libs[dep])
+
+    if "QtNetwork" in selected:
+        for name in qt_libs.values():
+            lower = name.lower()
+            if lower.startswith("libssl") or lower.startswith("libcrypto"):
+                dll_queue.append(name)
+
+    if qml:
+        qml_dir = os.path.join(qt_root, "qml")
+        for rel_root in sorted(qml_bare):
+            base = os.path.join(qml_dir, *rel_root.split("/"))
+            if not os.path.isdir(base):
+                continue
+            for name in os.listdir(base):
+                path = os.path.join(base, name)
+                if not name.lower().endswith(".dll") or not os.path.isfile(path):
+                    continue
+                for dep in pe_imports(path):
+                    if dep in qt_libs:
+                        dll_queue.append(qt_libs[dep])
+        for rel_root in sorted(qml_roots, key=lambda item: (len(item), item)):
+            base = os.path.join(qml_dir, *rel_root.split("/"))
+            if not os.path.isdir(base):
+                continue
+            for current, _dirs, files in os.walk(base):
+                for name in files:
+                    if not name.lower().endswith(".dll"):
+                        continue
+                    for dep in pe_imports(os.path.join(current, name)):
+                        if dep in qt_libs:
+                            dll_queue.append(qt_libs[dep])
+
+    qt_dlls = set()
+    seen = set()
+    while dll_queue:
+        name = dll_queue.pop(0)
+        lower = name.lower()
+        if lower in seen or lower not in qt_libs:
+            continue
+        seen.add(lower)
+        actual = qt_libs[lower]
+        qt_dlls.add(actual)
+        for dep in pe_imports(os.path.join(qt_bin, actual)):
+            if dep in qt_libs:
+                dll_queue.append(qt_libs[dep])
+
+    if any(tail.startswith("Qt") for tail in selected) and not qt_dlls:
+        return {"full": True, "reason": "Qt DLL import scan failed"}
+
+    log("  + pyqt5-minimal: %s -> %d pyd, %d Qt DLLs, %d plugins" % (
+        ", ".join(sorted(bases)), len(pyd_files), len(qt_dlls), len(plugins)))
+    return {
+        "full": False,
+        "pyd_files": pyd_files,
+        "qt_dlls": qt_dlls,
+        "plugins": plugins,
+        "qml_roots": qml_roots,
+        "qml_bare": qml_bare,
+        "uic": uic,
+        "tools": tools,
+    }
+
+
+def pyqt6_stub_imports(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            tree = ast.parse(handle.read(), filename=path)
+    except (OSError, SyntaxError):
+        return None
+    deps = set()
+    for node in tree.body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            break
+        if isinstance(node, ast.ImportFrom):
+            if node.module == "PyQt6":
+                for alias in node.names:
+                    deps.add(alias.name)
+            elif node.module and node.module.startswith("PyQt6."):
+                deps.add(node.module.split(".", 1)[1].split(".")[0])
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("PyQt6."):
+                    deps.add(alias.name.split(".", 1)[1].split(".")[0])
+    return deps
+
+
+def build_pyqt6_plan(env, used_modules):
+    dist = None
+    for candidate in env.dists:
+        if norm_dist(candidate.name) == "pyqt6":
+            dist = candidate
+            break
+    if dist is None:
+        return {"full": True, "reason": "PyQt6 distribution not found"}
+    root = os.path.join(dist.site_root, "PyQt6")
+    qt_root = os.path.join(root, "Qt6")
+    if not os.path.isdir(root) or not os.path.isdir(qt_root):
+        return {"full": True, "reason": "PyQt6/Qt6 not found"}
+
+    bases = set()
+    for dotted in used_modules:
+        if dotted == "PyQt6":
+            bases.add("")
+        elif dotted.startswith("PyQt6."):
+            bases.add(dotted.split(".", 1)[1].split(".")[0])
+    bases.discard("")
+    if not bases:
+        return {"full": True, "reason": "only PyQt6 was imported"}
+    if any(base in ("QtWebEngineCore", "QtWebEngineWidgets", "QtWebEngineQuick")
+           for base in bases):
+        return {"full": True,
+                "reason": "QtWebEngine needs the full Qt6 payload"}
+    qml = any(base in PYQT6_QML_MODULES for base in bases)
+
+    available = {name[:-4] for name in os.listdir(root)
+                 if name.lower().endswith(".pyd")}
+    roots = set()
+    uic = False
+    sip = True
+    for base in bases:
+        if base == "uic":
+            uic = True
+            roots.update({"QtCore", "QtGui", "QtWidgets"})
+        elif base == "sip":
+            sip = True
+        elif base in available:
+            roots.add(base)
+        else:
+            return {"full": True, "reason": "unsupported PyQt6 module: " + base}
+    if roots:
+        roots.add("QtCore")
+
+    selected = set()
+    queue = list(roots)
+    while queue:
+        tail = queue.pop(0)
+        if tail in selected:
+            continue
+        pyd_path = os.path.join(root, tail + ".pyd")
+        if not os.path.isfile(pyd_path):
+            continue
+        selected.add(tail)
+        deps = pyqt6_stub_imports(os.path.join(root, tail + ".pyi"))
+        if deps is None:
+            return {"full": True, "reason": "missing PyQt6 stub for " + tail}
+        for dep in deps:
+            if dep == "sip":
+                sip = True
+            elif dep in available and dep not in selected:
+                queue.append(dep)
+        for dep in pyd_module_refs(pyd_path, "PyQt6"):
+            if dep == "sip":
+                sip = True
+            elif dep in available and dep not in selected:
+                queue.append(dep)
+
+    pyd_files = {tail + ".pyd" for tail in selected}
+    if sip:
+        for name in os.listdir(root):
+            lower = name.lower()
+            if lower.startswith("sip.") and lower.endswith(".pyd"):
+                pyd_files.add(name)
+
+    qml_roots = set()
+    qml_bare = set()
+    if qml:
+        qml_dir = os.path.join(qt_root, "qml")
+        qml_bare.add("QtQuick")
+        if os.path.isdir(os.path.join(qml_dir, "QtQml")):
+            qml_roots.add("QtQml")
+
+        def add_qml_module(rel):
+            if os.path.isdir(os.path.join(qml_dir, *rel.split("/"))):
+                qml_roots.add(rel)
+
+        for base in bases:
+            extra = PYQT6_QML_EXTRA.get(base)
+            if extra:
+                add_qml_module(extra)
+        for module in scan_qml_imports(env.script_dir):
+            resolved = resolve_qml_module(qml_dir, module)
+            if module == "QtQuick":
+                qml_bare.add("QtQuick")
+                continue
+            if module == "QtQuick.Controls" or module.startswith("QtQuick.Controls."):
+                qml_bare.add("QtQuick/Controls")
+                for extra in ("QtQuick/Controls/Basic", "QtQuick/Controls/Windows",
+                              "QtQuick/Controls/Fusion", "QtQuick/Controls/impl",
+                              "QtQuick/Templates", "QtQuick/Window",
+                              "QtQuick/NativeStyle"):
+                    if os.path.isdir(os.path.join(qml_dir, *extra.split("/"))):
+                        qml_roots.add(extra)
+                if module != "QtQuick.Controls":
+                    qml_roots.add(module.replace(".", "/"))
+                continue
+            if resolved:
+                qml_roots.add(resolved)
+
+    qt_bin = os.path.join(qt_root, "bin")
+    qt_libs = {}
+    if os.path.isdir(qt_bin):
+        for name in os.listdir(qt_bin):
+            if name.lower().endswith(".dll"):
+                qt_libs[name.lower()] = name
+
+    dll_queue = []
+    for name in pyd_files:
+        for dep in pe_imports(os.path.join(root, name)):
+            if dep in qt_libs:
+                dll_queue.append(qt_libs[dep])
+
+    plugins = set()
+
+    def add_plugin(rel):
+        source = os.path.join(qt_root, "plugins", *rel.split("/"))
+        if os.path.isfile(source):
+            plugins.add(rel)
+
+    def add_plugin_dir(rel):
+        source = os.path.join(qt_root, "plugins", rel)
+        if os.path.isdir(source):
+            for name in os.listdir(source):
+                if name.lower().endswith(".dll"):
+                    add_plugin(rel + "/" + name)
+
+    if "QtGui" in selected or "QtWidgets" in selected:
+        add_plugin("platforms/qwindows.dll")
+        add_plugin("imageformats/qico.dll")
+        add_plugin("imageformats/qjpeg.dll")
+    if "QtWidgets" in selected:
+        add_plugin("styles/qmodernwindowsstyle.dll")
+    if "QtSvg" in selected or "QtSvgWidgets" in selected:
+        add_plugin("imageformats/qsvg.dll")
+        add_plugin("iconengines/qsvgicon.dll")
+    if "QtNetwork" in selected:
+        add_plugin("tls/qschannelbackend.dll")
+        add_plugin("networkinformation/qnetworklistmanager.dll")
+    if "QtPrintSupport" in selected:
+        add_plugin("printsupport/windowsprintersupport.dll")
+    if "QtSql" in selected:
+        add_plugin("sqldrivers/qsqlite.dll")
+    if "QtMultimedia" in selected or "QtMultimediaWidgets" in selected:
+        add_plugin("multimedia/windowsmediaplugin.dll")
+    if "QtTextToSpeech" in selected:
+        add_plugin("texttospeech/qtexttospeech_sapi.dll")
+    if "QtPositioning" in selected:
+        add_plugin_dir("position")
+    if "QtLocation" in selected:
+        add_plugin("geoservices/qtgeoservices_osm.dll")
+    if "QtPdf" in selected or "QtPdfWidgets" in selected:
+        add_plugin("imageformats/qpdf.dll")
+
+    for rel in sorted(plugins):
+        source = os.path.join(qt_root, "plugins", *rel.split("/"))
+        for dep in pe_imports(source):
+            if dep in qt_libs:
+                dll_queue.append(qt_libs[dep])
+
+    if qml:
+        qml_dir = os.path.join(qt_root, "qml")
+        for rel_root in sorted(qml_bare):
+            base = os.path.join(qml_dir, *rel_root.split("/"))
+            if not os.path.isdir(base):
+                continue
+            for name in os.listdir(base):
+                path = os.path.join(base, name)
+                if not name.lower().endswith(".dll") or not os.path.isfile(path):
+                    continue
+                for dep in pe_imports(path):
+                    if dep in qt_libs:
+                        dll_queue.append(qt_libs[dep])
+        for rel_root in sorted(qml_roots, key=lambda item: (len(item), item)):
+            base = os.path.join(qml_dir, *rel_root.split("/"))
+            if not os.path.isdir(base):
+                continue
+            for current, _dirs, files in os.walk(base):
+                for name in files:
+                    if not name.lower().endswith(".dll"):
+                        continue
+                    for dep in pe_imports(os.path.join(current, name)):
+                        if dep in qt_libs:
+                            dll_queue.append(qt_libs[dep])
+
+    dll_files = set()
+    seen = set()
+    while dll_queue:
+        name = dll_queue.pop(0)
+        lower = name.lower()
+        if lower in seen or lower not in qt_libs:
+            continue
+        seen.add(lower)
+        actual = qt_libs[lower]
+        dll_files.add(actual)
+        for dep in pe_imports(os.path.join(qt_bin, actual)):
+            if dep in qt_libs:
+                dll_queue.append(qt_libs[dep])
+
+    if selected and not dll_files:
+        return {"full": True, "reason": "Qt6 DLL import scan failed"}
+
+    log("  + pyqt6-minimal: %s -> %d pyd, %d Qt DLLs, %d plugins%s" % (
+        ", ".join(sorted(bases)) or "(package only)", len(pyd_files),
+        len(dll_files), len(plugins), ", qml" if qml else ""))
+    return {
+        "full": False,
+        "pyd_files": pyd_files,
+        "qt_dlls": dll_files,
+        "plugins": plugins,
+        "qml_roots": qml_roots,
+        "qml_bare": qml_bare,
+        "uic": uic,
+    }
+
+
+def pyqt6_allows(rel, plan):
+    rel = rel.replace("\\", "/")
+    if rel.startswith("../Scripts/") or rel.startswith("Scripts/"):
+        return True
+    if not rel.startswith("PyQt6/"):
+        return False
+    rest = rel[len("PyQt6/"):]
+    if rest in ("__init__.py", "py.typed"):
+        return True
+    if rest.startswith("uic/"):
+        return plan.get("uic", False)
+    if rest.startswith("Qt6/bin/"):
+        return rest[len("Qt6/bin/"):] in plan["qt_dlls"]
+    if rest.startswith("Qt6/plugins/"):
+        return rest[len("Qt6/plugins/"):] in plan["plugins"]
+    if rest.startswith("Qt6/qml/"):
+        return qml_allowed_path(rest[len("Qt6/qml/"):], plan)
+    if "/" in rest:
+        return False
+    return rest in plan["pyd_files"]
+
+
+def pyqt5_allows(rel, plan):
+    rel = rel.replace("\\", "/")
+    if rel.startswith("../Scripts/") or rel.startswith("Scripts/"):
+        return True
+    if not rel.startswith("PyQt5/"):
+        return False
+    rest = rel[len("PyQt5/"):]
+    if rest == "__init__.py":
+        return True
+    if rest.startswith("uic/"):
+        return plan.get("uic", False)
+    if rest in ("pylupdate_main.py", "pyrcc_main.py"):
+        return plan.get("tools", False)
+    if rest.startswith("Qt5/"):
+        sub = rest[4:]
+        if sub.startswith("bin/"):
+            return sub[4:] in plan["qt_dlls"]
+        if sub.startswith("plugins/"):
+            return sub[8:] in plan["plugins"]
+        if sub.startswith("qml/"):
+            return qml_allowed_path(sub[4:], plan)
+        return False
+    if "/" in rest:
+        return False
+    return rest in plan["pyd_files"]
+
+
+PYSIDE6_DIST_NAMES = {"pyside6", "pyside6-essentials", "pyside6-addons",
+                      "pyside6-webengine", "pyside6-pdf"}
+PYSIDE6_QML_MODULES = {
+    "QtQml", "QtQmlCore", "QtQmlModels", "QtQmlNetwork", "QtQmlWorkerScript",
+    "QtQmlXmlListModel", "QtQuick", "QtQuickControls2", "QtQuickWidgets",
+    "QtQuickTest", "QtQuick3D", "QtQuick3DParticles", "QtQuick3DPhysics",
+    "QtQuickEffects", "QtQuickLayouts", "QtQuickParticles", "QtQuickShapes",
+    "QtQuickTimeline", "QtQuickVectorImage", "QtLabsAnimation",
+    "QtLabsFolderListModel", "QtLabsPlatform", "QtLabsQmlModels",
+    "QtLabsSettings", "QtLabsSharedImage", "QtLabsWavefrontMesh",
+}
+PYSIDE6_WEBENGINE_MODULES = {
+    "QtWebEngineCore", "QtWebEngineWidgets", "QtWebEngineQuick", "QtWebView",
+}
+PYSIDE6_QML_EXTRA = {
+    "QtCharts": "QtCharts",
+    "QtDataVisualization": "QtDataVisualization",
+    "QtGraphs": "QtGraphs",
+    "QtLocation": "QtLocation",
+    "QtMultimedia": "QtMultimedia",
+    "QtMultimediaWidgets": "QtMultimedia",
+    "QtPositioning": "QtPositioning",
+    "QtQuick3D": "QtQuick3D",
+    "QtRemoteObjects": "QtRemoteObjects",
+    "QtScxml": "QtScxml",
+    "QtSensors": "QtSensors",
+    "QtTest": "QtTest",
+    "QtTextToSpeech": "QtTextToSpeech",
+    "QtWebChannel": "QtWebChannel",
+    "QtWebSockets": "QtWebSockets",
+}
+
+
+def is_pyside6_dist(dist):
+    return norm_dist(dist.name) in PYSIDE6_DIST_NAMES
+
+
+def pyside6_stub_imports(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            tree = ast.parse(handle.read(), filename=path)
+    except (OSError, SyntaxError):
+        return None
+    deps = set()
+    for node in tree.body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            break
+        if isinstance(node, ast.ImportFrom):
+            if node.module == "PySide6":
+                for alias in node.names:
+                    deps.add(alias.name)
+            elif node.module and node.module.startswith("PySide6."):
+                deps.add(node.module.split(".", 1)[1].split(".")[0])
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("PySide6."):
+                    deps.add(alias.name.split(".", 1)[1].split(".")[0])
+    return deps
+
+
+def scan_qml_imports(directory):
+    names = set()
+    if not os.path.isdir(directory):
+        return names
+    for current, dirs, files in os.walk(directory):
+        dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git",
+                                                "site-packages", ".site-packages",
+                                                ".runtime", "node_modules",
+                                                "build", "dist")
+                   and not d.lower().startswith("out_")]
+        for name in files:
+            lower = name.lower()
+            if not lower.endswith(".qml") and not lower.endswith(".py"):
+                continue
+            try:
+                with open(os.path.join(current, name), "r",
+                          encoding="utf-8", errors="replace") as handle:
+                    text = handle.read()
+            except OSError:
+                continue
+            for line in text.splitlines():
+                match = re.match(r"\s*import\s+(Qt[A-Za-z0-9_.]*)", line)
+                if match:
+                    names.add(match.group(1))
+    return names
+
+
+def scan_qml_controls1(directory):
+    if not os.path.isdir(directory):
+        return False
+    for current, dirs, files in os.walk(directory):
+        dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git",
+                                                "site-packages", ".site-packages",
+                                                ".runtime", "node_modules",
+                                                "build", "dist")
+                   and not d.lower().startswith("out_")]
+        for name in files:
+            if not name.lower().endswith(".qml"):
+                continue
+            try:
+                with open(os.path.join(current, name), "r",
+                          encoding="utf-8", errors="replace") as handle:
+                    text = handle.read()
+            except OSError:
+                continue
+            for line in text.splitlines():
+                if re.match(r"\s*import\s+QtQuick\.Controls[\w.]*\s+1(?:\.\d+)?\b",
+                            line):
+                    return True
+    return False
+
+
+def build_pyside6_plan(env, used_modules):
+    root = None
+    for dist in env.dists:
+        if not is_pyside6_dist(dist):
+            continue
+        candidate = os.path.join(dist.site_root, "PySide6")
+        if os.path.isdir(candidate):
+            root = candidate
+            break
+    if root is None:
+        return {"full": True, "reason": "PySide6 package not found"}
+
+    bases = set()
+    for dotted in used_modules:
+        if dotted == "PySide6":
+            bases.add("")
+        elif dotted.startswith("PySide6."):
+            bases.add(dotted.split(".", 1)[1].split(".")[0])
+    bases.discard("")
+
+    if any(base in PYSIDE6_WEBENGINE_MODULES for base in bases):
+        return {"full": True,
+                "reason": "QtWebEngine/QtWebView needs the full Qt6 payload"}
+
+    available = {name[:-4] for name in os.listdir(root)
+                 if name.lower().endswith(".pyd")}
+    qml = any(base in PYSIDE6_QML_MODULES for base in bases)
+    qtasyncio = "QtAsyncio" in bases
+    qml_roots = set()
+    qml_bare = set()
+    if qml:
+        qml_roots.add("QtQml")
+        qml_roots.add("QtCore")
+        qml_bare.add("QtQuick")
+
+        def add_qml_module(rel):
+            if os.path.isdir(os.path.join(root, "qml", *rel.split("/"))):
+                qml_roots.add(rel)
+
+        for base in bases:
+            extra = PYSIDE6_QML_EXTRA.get(base)
+            if extra:
+                add_qml_module(extra)
+        for module in scan_qml_imports(env.script_dir):
+            rel = module.replace(".", "/")
+            if module == "QtQuick":
+                qml_bare.add("QtQuick")
+                continue
+            if module == "QtQuick.Controls" or module.startswith("QtQuick.Controls."):
+                qml_bare.add("QtQuick/Controls")
+                add_qml_module("QtQuick/Controls/impl")
+                add_qml_module("QtQuick/Templates")
+                add_qml_module("QtQuick/Window")
+                add_qml_module("QtQuick/Controls/Windows")
+                add_qml_module("QtQuick/Controls/Fusion")
+                add_qml_module("QtQuick/NativeStyle")
+                if module == "QtQuick.Controls":
+                    add_qml_module("QtQuick/Controls/Basic")
+                else:
+                    add_qml_module(rel)
+                continue
+            if os.path.isdir(os.path.join(root, "qml", *rel.split("/"))):
+                qml_roots.add(rel)
+            else:
+                top = module.split(".", 1)[0]
+                if os.path.isdir(os.path.join(root, "qml", top)):
+                    qml_roots.add(top)
+    roots = set(bases)
+    roots.discard("QtAsyncio")
+    if roots:
+        roots.add("QtCore")
+    for base in roots:
+        if base not in available:
+            return {"full": True, "reason": "unsupported PySide6 module: " + base}
+
+    selected = set()
+    queue = list(roots)
+    while queue:
+        tail = queue.pop(0)
+        if tail in selected:
+            continue
+        pyd_path = os.path.join(root, tail + ".pyd")
+        if not os.path.isfile(pyd_path):
+            continue
+        selected.add(tail)
+        deps = pyside6_stub_imports(os.path.join(root, tail + ".pyi"))
+        if deps is None:
+            return {"full": True, "reason": "missing PySide6 stub for " + tail}
+        for dep in deps:
+            if dep == "QtAsyncio":
+                qtasyncio = True
+            elif dep in available and dep not in selected:
+                queue.append(dep)
+        for dep in pyd_module_refs(pyd_path, "PySide6"):
+            if dep == "QtAsyncio":
+                qtasyncio = True
+            elif dep in available and dep not in selected:
+                queue.append(dep)
+
+    pyd_files = {tail + ".pyd" for tail in selected}
+
+    root_dlls = {}
+    for name in os.listdir(root):
+        if name.lower().endswith(".dll"):
+            root_dlls[name.lower()] = name
+
+    dll_queue = []
+    for name in pyd_files:
+        for dep in pe_imports(os.path.join(root, name)):
+            if dep in root_dlls:
+                dll_queue.append(root_dlls[dep])
+
+    plugins = set()
+
+    def add_plugin(rel):
+        source = os.path.join(root, "plugins", *rel.split("/"))
+        if os.path.isfile(source):
+            plugins.add(rel)
+
+    def add_plugin_dir(rel):
+        source = os.path.join(root, "plugins", rel)
+        if os.path.isdir(source):
+            for name in os.listdir(source):
+                if name.lower().endswith(".dll"):
+                    add_plugin(rel + "/" + name)
+
+    if "QtGui" in selected or "QtWidgets" in selected:
+        add_plugin("platforms/qwindows.dll")
+        add_plugin("imageformats/qico.dll")
+        add_plugin("imageformats/qjpeg.dll")
+    if "QtWidgets" in selected:
+        add_plugin("styles/qmodernwindowsstyle.dll")
+    if "QtSvg" in selected:
+        add_plugin("imageformats/qsvg.dll")
+        add_plugin("iconengines/qsvgicon.dll")
+    if "QtNetwork" in selected:
+        add_plugin("tls/qschannelbackend.dll")
+        add_plugin("networkinformation/qnetworklistmanager.dll")
+    if "QtSql" in selected:
+        add_plugin("sqldrivers/qsqlite.dll")
+    if "QtPrintSupport" in selected:
+        add_plugin("printsupport/windowsprintersupport.dll")
+    if "QtMultimedia" in selected or "QtMultimediaWidgets" in selected:
+        add_plugin("multimedia/windowsmediaplugin.dll")
+    if "QtTextToSpeech" in selected:
+        add_plugin("texttospeech/qtexttospeech_sapi.dll")
+    if "QtPositioning" in selected:
+        add_plugin_dir("position")
+    if "QtLocation" in selected:
+        add_plugin("geoservices/qtgeoservices_osm.dll")
+    if "QtPdf" in selected or "QtPdfWidgets" in selected:
+        add_plugin("imageformats/qpdf.dll")
+
+    for rel in sorted(plugins):
+        source = os.path.join(root, "plugins", *rel.split("/"))
+        for dep in pe_imports(source):
+            if dep in root_dlls:
+                dll_queue.append(root_dlls[dep])
+
+    if qml:
+        qml_root = os.path.join(root, "qml")
+        for rel_root in sorted(qml_bare):
+            base = os.path.join(qml_root, *rel_root.split("/"))
+            if not os.path.isdir(base):
+                continue
+            for name in os.listdir(base):
+                path = os.path.join(base, name)
+                if not name.lower().endswith(".dll") or not os.path.isfile(path):
+                    continue
+                for dep in pe_imports(path):
+                    if dep in root_dlls:
+                        dll_queue.append(root_dlls[dep])
+        scanned = []
+        for rel_root in sorted(qml_roots, key=lambda item: (len(item), item)):
+            base = os.path.join(qml_root, *rel_root.split("/"))
+            if not os.path.isdir(base):
+                continue
+            if any(base == old or base.startswith(old + os.sep)
+                   for old in scanned):
+                continue
+            scanned.append(base)
+            for current, _dirs, files in os.walk(base):
+                for name in files:
+                    if not name.lower().endswith(".dll"):
+                        continue
+                    for dep in pe_imports(os.path.join(current, name)):
+                        if dep in root_dlls:
+                            dll_queue.append(root_dlls[dep])
+
+    dll_files = set()
+    seen = set()
+    while dll_queue:
+        name = dll_queue.pop(0)
+        lower = name.lower()
+        if lower in seen or lower not in root_dlls:
+            continue
+        seen.add(lower)
+        actual = root_dlls[lower]
+        dll_files.add(actual)
+        for dep in pe_imports(os.path.join(root, actual)):
+            if dep in root_dlls:
+                dll_queue.append(root_dlls[dep])
+
+    if selected and not dll_files:
+        return {"full": True, "reason": "Qt6 DLL import scan failed"}
+
+    files = set(pyd_files) | set(dll_files)
+    if "pyside6.abi3.dll" in root_dlls:
+        files.add("pyside6.abi3.dll")
+    if qml and "pyside6qml.abi3.dll" in root_dlls:
+        files.add("pyside6qml.abi3.dll")
+
+    log("  + pyside6-minimal: %s -> %d pyd, %d Qt DLLs, %d plugins%s" % (
+        ", ".join(sorted(bases)) or "(package only)", len(pyd_files),
+        len(dll_files), len(plugins), ", qml" if qml else ""))
+    return {
+        "full": False,
+        "files": files,
+        "plugins": plugins,
+        "qml": qml,
+        "qml_roots": qml_roots,
+        "qml_bare": qml_bare,
+        "qtasyncio": qtasyncio,
+    }
+
+
+def pyside6_allows(rel, plan):
+    rel = rel.replace("\\", "/")
+    if rel.startswith("../Scripts/") or rel.startswith("Scripts/"):
+        return True
+    if not rel.startswith("PySide6/"):
+        return False
+    rest = rel[len("PySide6/"):]
+    if rest in ("__init__.py", "_config.py", "_git_pyside_version.py",
+                "py.typed"):
+        return True
+    if rest.startswith("QtAsyncio/"):
+        return plan.get("qtasyncio", False)
+    if rest.startswith("qml/"):
+        sub = rest[len("qml/"):]
+        for root in plan.get("qml_bare", ()):
+            if sub == root:
+                return True
+            if sub.startswith(root + "/") and "/" not in sub[len(root) + 1:]:
+                return True
+        for root in plan.get("qml_roots", ()):
+            if sub == root or sub.startswith(root + "/"):
+                return True
+        return False
+    if rest.startswith("plugins/"):
+        return rest[len("plugins/"):] in plan["plugins"]
+    if rest.startswith("resources/") or rest.startswith("translations/"):
+        return False
+    if "/" in rest:
+        return False
+    return rest in plan["files"]
+
+
+PYSIDE2_DIST_NAMES = {"pyside2"}
+PYSIDE2_QML_MODULES = {
+    "QtQml", "QtQuick", "QtQuickControls2", "QtQuickWidgets", "QtQuickTest",
+    "QtQuick3D", "QtQuickParticles", "QtQuickShapes", "QtQuickTimeline",
+}
+PYSIDE2_WEBENGINE_MODULES = {
+    "QtWebEngine", "QtWebEngineCore", "QtWebEngineWidgets", "QtWebView",
+}
+PYSIDE2_QML_EXTRA = {
+    "QtCharts": "QtCharts",
+    "QtDataVisualization": "QtDataVisualization",
+    "QtLocation": "QtLocation",
+    "QtMultimedia": "QtMultimedia",
+    "QtMultimediaWidgets": "QtMultimedia",
+    "QtPositioning": "QtPositioning",
+    "QtQuick3D": "QtQuick3D",
+    "QtRemoteObjects": "QtRemoteObjects",
+    "QtScxml": "QtScxml",
+    "QtSensors": "QtSensors",
+    "QtTest": "QtTest",
+    "QtTextToSpeech": "QtTextToSpeech",
+    "QtWebChannel": "QtWebChannel",
+    "QtWebSockets": "QtWebSockets",
+}
+
+
+def is_pyside2_dist(dist):
+    return norm_dist(dist.name) in PYSIDE2_DIST_NAMES
+
+
+def is_opencv_dist(dist):
+    return norm_dist(dist.name) in OPENCV_DIST_NAMES
+
+
+def is_onnxruntime_dist(dist):
+    return norm_dist(dist.name) in ONNXRUNTIME_DIST_NAMES
+
+
+def is_scipy_dist(dist):
+    return norm_dist(dist.name) in SCIPY_DIST_NAMES
+
+
+def is_pywin32_dist(dist):
+    return norm_dist(dist.name) in PYWIN32_DIST_NAMES
+
+
+def pyside2_stub_imports(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            tree = ast.parse(handle.read(), filename=path)
+    except (OSError, SyntaxError):
+        return None
+    deps = set()
+    for node in tree.body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            break
+        if isinstance(node, ast.ImportFrom):
+            if node.module == "PySide2":
+                for alias in node.names:
+                    deps.add(alias.name)
+            elif node.module and node.module.startswith("PySide2."):
+                deps.add(node.module.split(".", 1)[1].split(".")[0])
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("PySide2."):
+                    deps.add(alias.name.split(".", 1)[1].split(".")[0])
+    return deps
+
+
+def build_pyside2_plan(env, used_modules):
+    dist = None
+    for candidate in env.dists:
+        if is_pyside2_dist(candidate):
+            dist = candidate
+            break
+    if dist is None:
+        return {"full": True, "reason": "PySide2 distribution not found"}
+    root = os.path.join(dist.site_root, "PySide2")
+    if not os.path.isdir(root):
+        return {"full": True, "reason": "PySide2 package not found"}
+
+    bases = set()
+    for dotted in used_modules:
+        if dotted == "PySide2":
+            bases.add("")
+        elif dotted.startswith("PySide2."):
+            bases.add(dotted.split(".", 1)[1].split(".")[0])
+    bases.discard("")
+
+    if any(base in PYSIDE2_WEBENGINE_MODULES for base in bases):
+        return {"full": True,
+                "reason": "QtWebEngine/QtWebView needs the full Qt5 payload"}
+
+    available = {name[:-4] for name in os.listdir(root)
+                 if name.lower().endswith(".pyd")}
+    qml = any(base in PYSIDE2_QML_MODULES for base in bases)
+    qml_roots = set()
+    qml_bare = set()
+    qml_dir = os.path.join(root, "qml")
+    controls1 = scan_qml_controls1(env.script_dir)
+    if qml:
+        qml_roots.add("QtQml")
+        qml_bare.add("QtQuick.2")
+
+        def add_qml_module(rel):
+            if os.path.isdir(os.path.join(qml_dir, *rel.split("/"))):
+                qml_roots.add(rel)
+
+        def add_qt5_controls1():
+            add_qml_module("QtQuick/Controls")
+            add_qml_module("QtQuick/PrivateWidgets")
+            add_qml_module("Qt/labs/folderlistmodel")
+            add_qml_module("Qt/labs/settings")
+
+        for base in bases:
+            extra = PYSIDE2_QML_EXTRA.get(base)
+            if extra:
+                add_qml_module(extra)
+        for module in scan_qml_imports(env.script_dir):
+            if module == "QtQuick":
+                qml_bare.add("QtQuick.2")
+                continue
+            if module == "QtQuick.Controls" or module.startswith("QtQuick.Controls."):
+                qml_roots.add("QtQuick/Controls.2")
+                qml_roots.add("QtQuick/Templates.2")
+                qml_roots.add("QtQuick/Window.2")
+                if controls1:
+                    add_qt5_controls1()
+                continue
+            if module == "QtQuick.Dialogs" or module.startswith("QtQuick.Dialogs."):
+                qml_roots.add("QtQuick/Dialogs")
+                add_qt5_controls1()
+                continue
+            resolved = resolve_qml_module(qml_dir, module)
+            if resolved:
+                qml_roots.add(resolved)
+            else:
+                top = module.split(".", 1)[0]
+                if os.path.isdir(os.path.join(qml_dir, top)):
+                    qml_roots.add(top)
+
+    roots = set(bases)
+    if roots:
+        roots.add("QtCore")
+    for base in roots:
+        if base not in available:
+            return {"full": True, "reason": "unsupported PySide2 module: " + base}
+
+    selected = set()
+    queue = list(roots)
+    while queue:
+        tail = queue.pop(0)
+        if tail in selected:
+            continue
+        pyd_path = os.path.join(root, tail + ".pyd")
+        if not os.path.isfile(pyd_path):
+            continue
+        selected.add(tail)
+        deps = pyside2_stub_imports(os.path.join(root, tail + ".pyi"))
+        if deps is None:
+            return {"full": True, "reason": "missing PySide2 stub for " + tail}
+        for dep in deps:
+            if dep in available and dep not in selected:
+                queue.append(dep)
+        for dep in pyd_module_refs(pyd_path, "PySide2"):
+            if dep in available and dep not in selected:
+                queue.append(dep)
+
+    pyd_files = {tail + ".pyd" for tail in selected}
+
+    root_dlls = {}
+    for name in os.listdir(root):
+        if name.lower().endswith(".dll"):
+            root_dlls[name.lower()] = name
+
+    dll_queue = []
+    for name in pyd_files:
+        for dep in pe_imports(os.path.join(root, name)):
+            if dep in root_dlls:
+                dll_queue.append(root_dlls[dep])
+
+    plugins = set()
+
+    def add_plugin(rel):
+        source = os.path.join(root, "plugins", *rel.split("/"))
+        if os.path.isfile(source):
+            plugins.add(rel)
+
+    def add_plugin_dir(rel):
+        source = os.path.join(root, "plugins", rel)
+        if os.path.isdir(source):
+            for name in os.listdir(source):
+                if name.lower().endswith(".dll"):
+                    add_plugin(rel + "/" + name)
+
+    if "QtGui" in selected or "QtWidgets" in selected:
+        add_plugin("platforms/qwindows.dll")
+        add_plugin("imageformats/qico.dll")
+        add_plugin("imageformats/qjpeg.dll")
+        add_plugin("imageformats/qsvg.dll")
+    if "QtWidgets" in selected:
+        add_plugin("styles/qwindowsvistastyle.dll")
+    if "QtSvg" in selected:
+        add_plugin("imageformats/qsvg.dll")
+        add_plugin("iconengines/qsvgicon.dll")
+    if "QtNetwork" in selected:
+        add_plugin("bearer/qgenericbearer.dll")
+    if "QtPrintSupport" in selected:
+        add_plugin("printsupport/windowsprintersupport.dll")
+    if "QtSql" in selected:
+        add_plugin("sqldrivers/qsqlite.dll")
+    if "QtMultimedia" in selected or "QtMultimediaWidgets" in selected:
+        add_plugin_dir("audio")
+        add_plugin_dir("mediaservice")
+    if "QtSensors" in selected:
+        add_plugin_dir("sensors")
+        add_plugin_dir("sensorgestures")
+    if "QtPositioning" in selected:
+        add_plugin_dir("position")
+    if "QtLocation" in selected:
+        add_plugin_dir("geoservices")
+    if "QtTextToSpeech" in selected:
+        add_plugin_dir("texttospeech")
+
+    for rel in sorted(plugins):
+        source = os.path.join(root, "plugins", *rel.split("/"))
+        for dep in pe_imports(source):
+            if dep in root_dlls:
+                dll_queue.append(root_dlls[dep])
+
+    if "QtNetwork" in selected:
+        for name in root_dlls.values():
+            lower = name.lower()
+            if lower.startswith("libssl") or lower.startswith("libcrypto"):
+                dll_queue.append(name)
+
+    if qml:
+        for rel_root in sorted(qml_bare):
+            base = os.path.join(qml_dir, *rel_root.split("/"))
+            if not os.path.isdir(base):
+                continue
+            for name in os.listdir(base):
+                path = os.path.join(base, name)
+                if not name.lower().endswith(".dll") or not os.path.isfile(path):
+                    continue
+                for dep in pe_imports(path):
+                    if dep in root_dlls:
+                        dll_queue.append(root_dlls[dep])
+        scanned = []
+        for rel_root in sorted(qml_roots, key=lambda item: (len(item), item)):
+            base = os.path.join(qml_dir, *rel_root.split("/"))
+            if not os.path.isdir(base):
+                continue
+            if any(base == old or base.startswith(old + os.sep)
+                   for old in scanned):
+                continue
+            scanned.append(base)
+            for current, _dirs, files in os.walk(base):
+                for name in files:
+                    if not name.lower().endswith(".dll"):
+                        continue
+                    for dep in pe_imports(os.path.join(current, name)):
+                        if dep in root_dlls:
+                            dll_queue.append(root_dlls[dep])
+
+    dll_files = set()
+    seen = set()
+    while dll_queue:
+        name = dll_queue.pop(0)
+        lower = name.lower()
+        if lower in seen or lower not in root_dlls:
+            continue
+        seen.add(lower)
+        actual = root_dlls[lower]
+        dll_files.add(actual)
+        for dep in pe_imports(os.path.join(root, actual)):
+            if dep in root_dlls:
+                dll_queue.append(root_dlls[dep])
+
+    if selected and not dll_files:
+        return {"full": True, "reason": "Qt5 DLL import scan failed"}
+
+    files = set(pyd_files) | set(dll_files)
+    if "pyside2.abi3.dll" in root_dlls:
+        files.add("pyside2.abi3.dll")
+
+    log("  + pyside2-minimal: %s -> %d pyd, %d Qt DLLs, %d plugins%s" % (
+        ", ".join(sorted(bases)) or "(package only)", len(pyd_files),
+        len(dll_files), len(plugins), ", qml" if qml else ""))
+    return {
+        "full": False,
+        "files": files,
+        "plugins": plugins,
+        "qml": qml,
+        "qml_roots": qml_roots,
+        "qml_bare": qml_bare,
+    }
+
+
+def pyside2_allows(rel, plan):
+    rel = rel.replace("\\", "/")
+    if rel.startswith("../Scripts/") or rel.startswith("Scripts/"):
+        return True
+    if not rel.startswith("PySide2/"):
+        return False
+    rest = rel[len("PySide2/"):]
+    if rest in ("__init__.py", "_config.py", "_git_pyside_version.py",
+                "py.typed", "qt.conf"):
+        return True
+    if rest.startswith("qml/"):
+        return qml_allowed_path(rest[len("qml/"):], plan)
+    if rest.startswith("plugins/"):
+        return rest[len("plugins/"):] in plan["plugins"]
+    if "/" in rest:
+        return False
+    return rest in plan["files"]
+
+
+def scan_business_features(env, output_dir=None):
+    flags = set()
+    skip = set()
+    if output_dir:
+        skip.add(os.path.normcase(os.path.abspath(output_dir)))
+    for current, dirs, files in os.walk(env.script_dir):
+        dirs[:] = [d for d in dirs
+                   if d not in ("__pycache__", ".git", ".runtime", "site-packages",
+                                ".site-packages", "Scripts", "node_modules",
+                                "build", "dist")
+                   and os.path.normcase(os.path.abspath(os.path.join(current, d))) not in skip]
+        for name in files:
+            if not name.lower().endswith(".py"):
+                continue
+            full = os.path.join(current, name)
+            try:
+                with open(full, "r", encoding="utf-8", errors="replace") as handle:
+                    text = handle.read()
+            except OSError:
+                continue
+            if re.search(r"\bVideoCapture\b|\bVideoWriter\b|CAP_(?:FFMPEG|MSMF|DSHOW)", text):
+                flags.add("opencv-video")
+            if re.search(r"\bcv2\.data\b|\bhaarcascades\b|\bCascadeClassifier\b", text):
+                flags.add("opencv-data")
+            for provider in ONNX_PROVIDER_FILES:
+                if provider in text:
+                    flags.add("onnx:" + provider)
+            if re.search(r"\bget_available_providers\b|\bset_providers\b|\bproviders\s*=", text):
+                flags.add("onnx-dynamic")
+    return flags
+
+
+def scan_nicegui_elements(directory):
+    used = set()
+    if not os.path.isdir(directory):
+        return used
+    optional = "|".join(sorted(NICEGUI_OPTIONAL_ELEMENTS))
+    ui_re = re.compile(r"\bui\.(" + optional + r")\b")
+    import_re = re.compile(r"\bnicegui\.elements\.(" + optional + r")\b")
+    for current, dirs, files in os.walk(directory):
+        dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git",
+                                                "site-packages", ".site-packages",
+                                                ".runtime", "node_modules",
+                                                "build", "dist")
+                   and not d.lower().startswith("out_")]
+        for name in files:
+            if not name.lower().endswith(".py"):
+                continue
+            try:
+                with open(os.path.join(current, name), "r",
+                          encoding="utf-8", errors="replace") as handle:
+                    text = handle.read()
+            except OSError:
+                continue
+            used.update(ui_re.findall(text))
+            used.update(import_re.findall(text))
+    return used
+
+
+def build_nicegui_plan(env):
+    dist = env.by_name.get("nicegui")
+    if dist is None:
+        return {"full": True, "reason": "NiceGUI distribution not found"}
+    used = scan_nicegui_elements(env.script_dir)
+    log("  + nicegui-minimal: optional elements %s" % (
+        ", ".join(sorted(used)) or "(none)"))
+    return {"full": False, "used": used}
+
+
+def nicegui_allows(rel, plan):
+    rel = rel.replace("\\", "/")
+    if rel.startswith("nicegui-") and ".dist-info/" in rel:
+        return True
+    if not rel.startswith("nicegui/"):
+        return False
+    rest = rel[len("nicegui/"):]
+    if rest.startswith("elements/"):
+        parts = rest.split("/")
+        if len(parts) >= 2 and parts[1] in NICEGUI_OPTIONAL_ELEMENTS:
+            return parts[1] in plan.get("used", ())
+    return True
+
+
+def _first_dist(env, names):
+    for name in names:
+        dist = env.by_name.get(norm_dist(name))
+        if dist is not None:
+            return dist
+    return None
+
+
+def _keep_scripts(rel):
+    return (rel.startswith("../Scripts/") or rel.startswith("Scripts/"))
+
+
+def build_opencv_plan(env, features):
+    dist = _first_dist(env, OPENCV_DIST_NAMES)
+    if dist is None:
+        return {"full": True, "reason": "OpenCV distribution not found"}
+    video = "opencv-video" in features
+    data = "opencv-data" in features
+    log("  + opencv-minimal: video=%s, data=%s" % (
+        "yes" if video else "no", "yes" if data else "no"))
+    return {"full": False, "video": video, "data": data}
+
+
+def opencv_allows(rel, plan):
+    rel = rel.replace("\\", "/")
+    if _keep_scripts(rel):
+        return True
+    if not rel.startswith("cv2/"):
+        return False
+    rest = rel[len("cv2/"):]
+    if rest.startswith(("samples/", "tests/")):
+        return False
+    if rest.startswith("data/") and not plan.get("data"):
+        return False
+    base = posixpath.basename(rest).lower()
+    if (base.startswith("opencv_videoio_ffmpeg")
+            and base.endswith(".dll") and not plan.get("video")):
+        return False
+    return True
+
+
+def build_onnxruntime_plan(env, features):
+    dist = _first_dist(env, ONNXRUNTIME_DIST_NAMES)
+    if dist is None:
+        return {"full": True, "reason": "onnxruntime distribution not found"}
+    dynamic = "onnx-dynamic" in features
+    providers = set()
+    for provider in ONNX_PROVIDER_FILES:
+        if "onnx:" + provider in features:
+            providers.add(provider)
+    if dynamic:
+        providers = set(ONNX_PROVIDER_FILES)
+    log("  + onnxruntime-minimal: providers=%s%s" % (
+        ", ".join(sorted(providers)) or "(CPU only)",
+        " (dynamic)" if dynamic else ""))
+    return {"full": False, "providers": providers, "dynamic": dynamic}
+
+
+def onnxruntime_allows(rel, plan):
+    rel = rel.replace("\\", "/")
+    if _keep_scripts(rel):
+        return True
+    if not rel.startswith("onnxruntime/"):
+        return False
+    rest = rel[len("onnxruntime/"):]
+    base = posixpath.basename(rest).lower()
+    if base.startswith("onnxruntime_providers_") and base.endswith(".dll"):
+        if base == "onnxruntime_providers_shared.dll":
+            return True
+        if plan.get("dynamic"):
+            return True
+        for provider, filename in ONNX_PROVIDER_FILES.items():
+            if base == filename.lower():
+                return provider in plan.get("providers", ())
+        return False
+    return True
+
+
+def build_scipy_plan(env, used_modules):
+    dist = _first_dist(env, SCIPY_DIST_NAMES)
+    if dist is None:
+        return {"full": True, "reason": "SciPy distribution not found"}
+    used = {name for name in used_modules
+            if name == "scipy" or name.startswith("scipy.")}
+    if not any(name != "scipy" for name in used):
+        return {"full": True, "reason": "only top-level scipy import"}
+
+    modules = {}
+    for rel in dist.files:
+        rel = posixpath.normpath(rel.replace("\\", "/"))
+        if not rel.startswith("scipy/") or not rel.endswith(".py"):
+            continue
+        rest = rel[len("scipy/"):]
+        if "__pycache__" in rest or rest.startswith("tests/"):
+            continue
+        parts = rest.split("/")
+        if parts[-1] == "__init__.py":
+            module = "scipy" + (("." + ".".join(parts[:-1])) if len(parts) > 1 else "")
+            is_package = True
+        else:
+            module = "scipy." + ".".join(parts[:-1] + [parts[-1][:-3]])
+            is_package = False
+        modules[module] = (rel, is_package)
+
+    tops = set()
+    seen = set()
+    queue = []
+    for name in used:
+        parts = name.split(".")
+        for index in range(1, len(parts) + 1):
+            queue.append(".".join(parts[:index]))
+
+    while queue:
+        name = queue.pop(0)
+        if name in seen:
+            continue
+        seen.add(name)
+        hit = modules.get(name)
+        if hit is None:
+            continue
+        rel, is_package = hit
+        rest = rel[len("scipy/"):]
+        top = rest.split("/")[0] if "/" in rest else ""
+        if top:
+            tops.add(top)
+        source = os.path.join(dist.site_root, *rel.split("/"))
+        for dep in scan_imports(env, source, name, is_package,
+                                top_level_only=True):
+            if dep == "scipy" or dep.startswith("scipy."):
+                queue.append(dep)
+
+    tops.update({"_lib", "fft"})
+    tops.discard("tests")
+    if not tops:
+        return {"full": True, "reason": "SciPy closure is empty"}
+    log("  + scipy-minimal: %s" % ", ".join(sorted(tops)))
+    return {"full": False, "tops": tops}
+
+
+def scipy_allows(rel, plan):
+    rel = rel.replace("\\", "/")
+    if _keep_scripts(rel):
+        return True
+    if rel.startswith("scipy.libs/"):
+        return True
+    if not rel.startswith("scipy/"):
+        return False
+    rest = rel[len("scipy/"):]
+    if "/" not in rest:
+        return True
+    top = rest.split("/")[0]
+    if top == "tests":
+        return False
+    return top in plan.get("tops", ())
+
+
+def build_pywin32_plan(env, used_modules):
+    dist = _first_dist(env, PYWIN32_DIST_NAMES)
+    if dist is None:
+        return {"full": True, "reason": "pywin32 distribution not found"}
+    roots = {name.split(".")[0] for name in used_modules}
+    if not roots:
+        return {"full": True, "reason": "no pywin32 module imports"}
+    keep = {"pywin32_system32", "win32"}
+    keep_com = bool(roots & {"win32com", "win32comext"})
+    keep_pythonwin = bool(roots & {"pythonwin", "win32ui", "win32uiole", "dde"})
+    if keep_com:
+        keep.update({"win32com", "win32comext"})
+    if keep_pythonwin:
+        keep.add("pythonwin")
+    log("  + pywin32-minimal: %s" % ", ".join(sorted(keep)))
+    return {"full": False, "keep": keep}
+
+
+def pywin32_allows(rel, plan):
+    rel = rel.replace("\\", "/")
+    if _keep_scripts(rel):
+        return True
+    if rel in ("pythoncom.py", "pywintypes.py"):
+        return True
+    top = rel.split("/")[0]
+    if top.endswith(".dist-info") or top in ("PyWin32.chm",):
+        return False
+    if top in ("win32", "win32com", "win32comext", "pythonwin",
+               "pywin32_system32"):
+        return top in plan.get("keep", ())
+    return False
+
+
+def flet_client_artifact():
+    if os.name == "nt":
+        return "flet-windows.zip"
+    if sys.platform == "darwin":
+        return "flet-macos.tar.gz"
+    return None
+
+
+def looks_like_flet_client(path):
+    if not os.path.isdir(path):
+        return False
+    if os.path.isdir(os.path.join(path, "flet")):
+        return True
+    if os.path.basename(path).lower() == "flet":
+        return (os.path.isfile(os.path.join(path, "flet.exe"))
+                or os.path.isdir(os.path.join(path, "data")))
+    return False
+
+
+def resolve_flet_client(env, dist):
+    artifact = flet_client_artifact()
+    if artifact is None:
+        raise ValueError("--flet-client currently supports Windows/macOS only")
+    cache = os.path.join(os.path.expanduser("~"), ".flet", "client",
+                         "flet-desktop-full-%s" % dist.version)
+    if looks_like_flet_client(cache):
+        return cache
+    raise ValueError(
+        "Flet client cache not found: %s; run the Flet app once so Flet "
+        "downloads its client, then pack again" % cache)
+
+
+def _zip_flet_client(source_dir, target):
+    tmp = target + ".tmp"
+    ensure_dir(os.path.dirname(target))
+    prefix = "" if os.path.isdir(os.path.join(source_dir, "flet")) else "flet/"
+    count = 0
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED,
+                             compresslevel=6) as archive:
+            for root, dirs, files in os.walk(source_dir):
+                dirs[:] = [name for name in dirs if name != "__pycache__"]
+                for name in files:
+                    if name in (".last-used", ".extensions"):
+                        continue
+                    full = os.path.join(root, name)
+                    if os.path.abspath(full) == os.path.abspath(target):
+                        continue
+                    rel = os.path.relpath(full, source_dir).replace(os.sep, "/")
+                    archive.write(full, prefix + rel)
+                    count += 1
+        os.replace(tmp, target)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return count
+
+
+def bundle_flet_client(env, data_dir, dist):
+    artifact = flet_client_artifact()
+    source = resolve_flet_client(env, dist)
+    target = os.path.join(data_dir, "site-packages", "flet_desktop",
+                           "app", artifact)
+    ensure_dir(os.path.dirname(target))
+    count = _zip_flet_client(source, target)
+    log("  + flet-client: zipped %d files from %s" % (count, source))
+    if artifact.endswith(".zip") and not zipfile.is_zipfile(target):
+        raise ValueError("Flet client archive is invalid: %s" % target)
+    return target
+
+
+def log(message=""):
+    print(message, flush=True)
+
+
+def discard_output(out_dir, code, message):
+    log("error: " + str(message))
+    if out_dir and os.path.isdir(out_dir):
+        shutil.rmtree(out_dir, ignore_errors=True)
+        log("  ! partial output removed: %s" % out_dir)
+    return code
+
+
+def ensure_dir(path):
+    if path and not os.path.isdir(path):
+        os.makedirs(path, exist_ok=True)
+
+
+def read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    except OSError:
+        return ""
+
+
+def norm_dist(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def copy_file(src, dst):
+    ensure_dir(os.path.dirname(dst))
+    shutil.copy2(src, dst)
+
+
+def iter_py(directory):
+    for current, dirs, files in os.walk(directory):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for name in files:
+            if not name.endswith(".py"):
+                continue
+            full = os.path.join(current, name)
+            yield full, os.path.relpath(full, directory)
+
+
+class Dist(object):
+
+    def __init__(self, name, version, site_root, info_dir):
+        self.name = name
+        self.version = version
+        self.site_root = site_root
+        self.info_dir = info_dir
+        self.requires = []
+        self.top_level = set()
+        self.files = []
+        self.copied = False
+
+    def read_metadata(self):
+        self.requires = parse_requires(os.path.join(self.info_dir, "METADATA"))
+        tops = os.path.join(self.info_dir, "top_level.txt")
+        if os.path.isfile(tops):
+            self.top_level = {x.strip() for x in read_text(tops).splitlines() if x.strip()}
+        record = os.path.join(self.info_dir, "RECORD")
+        if os.path.isfile(record):
+            try:
+                with open(record, "r", encoding="utf-8", errors="replace", newline="") as handle:
+                    for row in csv.reader(handle):
+                        if row and row[0]:
+                            self.files.append(row[0].replace("\\", "/"))
+            except OSError:
+                pass
+        if not self.top_level:
+            self.top_level = self.infer_top_level()
+
+    def infer_top_level(self):
+        tops = set()
+        for rel in self.files:
+            rel = posixpath.normpath(rel)
+            if rel.startswith("..") or rel.startswith("__pycache__"):
+                continue
+            head = rel.split("/")[0]
+            if head.endswith(".dist-info"):
+                continue
+            if head.endswith(".py"):
+                tops.add(head[:-3])
+            elif head.endswith((".pyc", ".pyo")):
+                continue
+            elif head.endswith(".pyd"):
+                tops.add(head.split(".")[0])
+            else:
+                tops.add(head)
+        return tops
+
+
+def _version_tuple(value):
+    result = []
+    for part in value.split("."):
+        match = re.match(r"(\d+)", part)
+        if not match:
+            break
+        result.append(int(match.group(1)))
+    return tuple(result)
+
+
+def _compare_version(left, op, right):
+    a = _version_tuple(left)
+    b = _version_tuple(right)
+    if op == "==":
+        return a == b
+    if op == "!=":
+        return a != b
+    if op == "<":
+        return a < b
+    if op == "<=":
+        return a <= b
+    if op == ">":
+        return a > b
+    if op == ">=":
+        return a >= b
+    if op == "~=":
+        return a >= b and a[:len(b) - 1] == b[:len(b) - 1]
+    return True
+
+
+def marker_allows(marker):
+    marker = re.sub(r"\s+", " ", marker.strip())
+    if not marker:
+        return True
+    clauses = re.split(r"\s+(and|or)\s+", marker)
+    operators = clauses[1::2]
+    values = clauses[0::2]
+    results = []
+    for clause in values:
+        clause = clause.strip().strip("()")
+        match = re.match(
+            r"(python_full_version|python_version|sys_platform|platform_system|"
+            r"os_name|implementation_name|platform_machine|extra)\s*"
+            r"(==|!=|<=|>=|<|>|~=)\s*[\"']([^\"']*)[\"']",
+            clause,
+        )
+        membership = None
+        if not match:
+            membership = re.match(
+                r"[\"']([^\"']*)[\"']\s+(not\s+in|in)\s+"
+                r"(python_full_version|python_version|sys_platform|platform_system|"
+                r"os_name|implementation_name|platform_machine)\s*$",
+                clause,
+            )
+            if not membership:
+                membership = re.match(
+                    r"(python_full_version|python_version|sys_platform|platform_system|"
+                    r"os_name|implementation_name|platform_machine)\s+"
+                    r"(not\s+in|in)\s+[\"']([^\"']*)[\"']\s*$",
+                    clause,
+                )
+                if membership:
+                    name, op, expected = membership.groups()
+                else:
+                    results.append(True)
+                    continue
+            else:
+                expected, op, name = membership.groups()
+            values_by_name = {
+                "python_version": "%d.%d" % (sys.version_info[0], sys.version_info[1]),
+                "python_full_version": platform.python_version(),
+                "sys_platform": sys.platform,
+                "platform_system": platform.system(),
+                "os_name": os.name,
+                "implementation_name": sys.implementation.name,
+                "platform_machine": platform.machine(),
+            }
+            actual = values_by_name[name]
+            if name in ("platform_system", "platform_machine"):
+                actual, expected = actual.lower(), expected.lower()
+            results.append((expected in actual) if op == "in" else (expected not in actual))
+            continue
+        name, op, expected = match.groups()
+        if name == "extra":
+            results.append(False)
+        elif name == "python_version":
+            results.append(_compare_version(
+                "%d.%d" % (sys.version_info[0], sys.version_info[1]), op, expected))
+        elif name == "python_full_version":
+            results.append(_compare_version(platform.python_version(), op, expected))
+        elif name == "sys_platform":
+            results.append(_compare_text(sys.platform, op, expected))
+        elif name == "platform_system":
+            results.append(_compare_text(platform.system(), op, expected, True))
+        elif name == "os_name":
+            results.append(_compare_text(os.name, op, expected))
+        elif name == "implementation_name":
+            results.append(_compare_text(sys.implementation.name, op, expected))
+        elif name == "platform_machine":
+            results.append(_compare_text(platform.machine(), op, expected, True))
+        else:
+            results.append(True)
+    if not results:
+        return True
+    if "or" in operators:
+        return any(results)
+    return all(results)
+
+
+def _compare_text(actual, op, expected, case_insensitive=False):
+    if case_insensitive:
+        actual, expected = actual.lower(), expected.lower()
+    if op == "==":
+        return actual == expected
+    if op == "!=":
+        return actual != expected
+    return True
+
+
+def parse_requires(path):
+    requires = []
+    for line in read_text(path).splitlines():
+        if not line.startswith("Requires-Dist:"):
+            continue
+        spec = line.split(":", 1)[1].strip()
+        marker = ""
+        if ";" in spec:
+            spec, marker = spec.split(";", 1)
+            marker = re.sub(r"\s+", " ", marker.strip())
+            if "extra ==" in marker or "extra==" in marker.replace(" ", ""):
+                continue
+            if not marker_allows(marker):
+                continue
+        match = re.match(r"[A-Za-z0-9_.\-]+", spec.strip())
+        if match:
+            requires.append(match.group(0))
+    return requires
+
+
+def index_dists(site_dirs):
+    dists = []
+    for root in site_dirs:
+        try:
+            entries = os.listdir(root)
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.endswith(".dist-info"):
+                continue
+            info = os.path.join(root, entry)
+            base = entry[: -len(".dist-info")]
+            name, _, version = base.rpartition("-")
+            dist = Dist(name, version, root, info)
+            dist.read_metadata()
+            dists.append(dist)
+    return dists
+
+
+class Environment(object):
+    def __init__(self, script_path, site_dirs, launcher):
+        self.script = os.path.abspath(script_path)
+        self.script_dir = os.path.dirname(self.script)
+        self.site_dirs = site_dirs
+        self.launcher = launcher
+        self.prefix = sys.prefix
+        self.stdlib = sysconfig.get_paths().get("stdlib") or os.path.join(self.prefix, "Lib")
+        self.dll_dir = os.path.join(self.prefix, "DLLs")
+        self.scripts_dir = os.path.join(self.prefix, "Scripts")
+        self.version_tag = "%d%d" % (sys.version_info[0], sys.version_info[1])
+        self.builtins = set(sys.builtin_module_names)
+        self.stdlib_tops = set(getattr(sys, "stdlib_module_names", ()))
+        self.dists = index_dists(site_dirs)
+        self.by_name = {}
+        self.top_owner = {}
+        self.file_owner = {}
+        for dist in self.dists:
+            self.by_name.setdefault(norm_dist(dist.name), dist)
+            for top in dist.top_level:
+                self.top_owner.setdefault(top, dist)
+            for entry in dist.files:
+                rel = posixpath.normpath(entry)
+                self.file_owner[(dist.site_root, rel)] = dist
+        self.nested_modules = {}
+        for dist in self.dists:
+            for entry in dist.files:
+                rel = posixpath.normpath(entry.replace("\\", "/"))
+                if rel.startswith("..") or "__pycache__" in rel:
+                    continue
+                base = posixpath.basename(rel)
+                if not base.endswith((".py", ".pyd")):
+                    continue
+                stem = base.rsplit(".", 1)[0]
+                if stem and stem != "__init__":
+                    self.nested_modules.setdefault(stem, (dist, rel))
+
+    def probe(self, root, parts):
+        base = os.path.join(root, *parts)
+        for candidate in (base + ".py", base + ".pyw",
+                          os.path.join(base, "__init__.py")):
+            if os.path.isfile(candidate):
+                return candidate
+        if os.path.isfile(base + ".pyd"):
+            return base + ".pyd"
+        tagged = sorted(glob.glob(base + ".*.pyd"))
+        if tagged:
+            return tagged[0]
+        if os.path.isdir(base):
+            hits = sorted(glob.glob(os.path.join(base, "*.pyd")))
+            if hits:
+                return hits[0]
+        return None
+
+    def resolve(self, dotted):
+        parts = [p for p in dotted.split(".") if p]
+        if not parts:
+            return ("missing", None, None)
+        if parts[0] in self.builtins:
+            return ("builtin", None, None)
+        hit = self.probe(self.script_dir, parts)
+        if hit:
+            return ("business", hit, self.script_dir)
+        hit = self.probe(self.stdlib, parts)
+        if hit:
+            return ("stdlib", hit, self.stdlib)
+        hit = self.probe(self.dll_dir, parts)
+        if hit:
+            return ("stdlib", hit, self.dll_dir)
+        if parts[0] in self.stdlib_tops:
+            return ("stdlib", None, None)
+        for root in self.site_dirs:
+            hit = self.probe(root, parts)
+            if hit:
+                return ("site", hit, root)
+        if len(parts) != 1:
+            return ("missing", None, None)
+        top = parts[0]
+        hit = self.nested_modules.get(top)
+        if hit is not None:
+            dist, rel = hit
+            full = os.path.join(dist.site_root, *rel.split("/"))
+            if os.path.isfile(full):
+                return ("site", full, dist.site_root)
+        return ("missing", None, None)
+
+    def owner_of_file(self, path, site_root):
+        try:
+            rel = os.path.relpath(path, site_root).replace("\\", "/")
+        except ValueError:
+            return None
+        return self.file_owner.get((site_root, rel))
+
+    def owner_of_module(self, dotted, path, site_root):
+        top = dotted.split(".")[0]
+        owner = self.owner_of_file(path, site_root)
+        if owner is not None:
+            return owner
+        dist = self.top_owner.get(top)
+        if dist is not None and dist.site_root == site_root:
+            return dist
+        for candidate in self.dists:
+            if candidate.site_root == site_root and top in candidate.top_level:
+                return candidate
+        return None
+
+    def script_dirs(self):
+        dirs = [self.scripts_dir]
+        for root in self.site_dirs:
+            sibling = os.path.join(os.path.dirname(root), "Scripts")
+            if sibling not in dirs:
+                dirs.append(sibling)
+        return dirs
+
+
+def module_package(module_name, is_package):
+    return module_name if is_package else module_name.rpartition(".")[0]
+
+
+def scan_imports(env, path, module_name, is_package, top_level_only=False):
+    names = set()
+    try:
+        with open(path, "rb") as handle:
+            source = handle.read()
+    except OSError:
+        return names
+    try:
+        tree = ast.parse(source, filename=path)
+    except SyntaxError:
+        log("  ! cannot parse %s, skipped" % path)
+        return names
+    nodes = tree.body if top_level_only else list(ast.walk(tree))
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                package = module_package(module_name, is_package)
+                for _ in range(node.level - 1):
+                    package = package.rpartition(".")[0]
+                base = (package + "." + base) if base else package
+                if base:
+                    names.add(base)
+                if not node.module:
+                    for alias in node.names:
+                        if alias.name != "*":
+                            names.add(base + "." + alias.name)
+            elif base:
+                names.add(base)
+                for alias in node.names:
+                    candidate = base + "." + alias.name
+                    if env.resolve(candidate)[0] != "missing":
+                        names.add(candidate)
+        elif isinstance(node, ast.Call):
+            func = node.func
+            literal = None
+            if isinstance(func, ast.Attribute) and func.attr == "import_module":
+                if node.args and isinstance(node.args[0], ast.Constant):
+                    literal = node.args[0].value
+            elif isinstance(func, ast.Name) and func.id == "__import__":
+                if node.args and isinstance(node.args[0], ast.Constant):
+                    literal = node.args[0].value
+            if isinstance(literal, str):
+                names.add(literal)
+    return {n for n in names if n and not n.startswith(".")}
+
+
+def copy_tree(src, dst, skip_top=None, skip_any=None, skip_file=None):
+    skip_top = skip_top or set()
+    skip_any = skip_any or {"__pycache__"}
+    if not os.path.isdir(src):
+        return
+    for root, dirs, files in os.walk(src):
+        rel = os.path.relpath(root, src)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        dirs[:] = [d for d in dirs
+                   if d not in skip_any and not (depth == 0 and d in skip_top)]
+        for name in files:
+            if name.endswith(".pyc"):
+                continue
+            if skip_file and skip_file(name):
+                continue
+            copy_file(os.path.join(root, name), os.path.join(dst, rel, name))
+
+
+def build_stdlib_zip(env, runtime_dir):
+    lib = os.path.join(env.prefix, "Lib")
+    archive_name = "python%s.zip" % env.version_tag
+    archive = os.path.join(runtime_dir, archive_name)
+    count = 0
+    try:
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as bundle:
+            for root, dirs, files in os.walk(lib):
+                rel = os.path.relpath(root, lib)
+                depth = 0 if rel == "." else rel.count(os.sep) + 1
+                dirs[:] = [d for d in dirs
+                           if d != "__pycache__" and not (depth == 0 and d in SKIP_LIB_TOP)]
+                for name in files:
+                    if name.endswith((".pyc", ".pyo")):
+                        continue
+                    full = os.path.join(root, name)
+                    arc = os.path.relpath(full, lib).replace(os.sep, "/")
+                    bundle.write(full, arc)
+                    count += 1
+    except OSError:
+        return None
+    log("  + %s (%d files, %.1f MB)" % (archive_name, count,
+                                        os.path.getsize(archive) / 1048576.0))
+    return archive_name
+
+
+def split_runtime_spec(value):
+    if not value:
+        return []
+    value = value.replace(";", ",")
+    return [item.strip().strip('"') for item in value.split(",")
+            if item.strip().strip('"')]
+
+
+def probe_extension_modules(names, roots):
+    if not names:
+        return set()
+    code = "\n".join((
+        "import json, sys",
+        "for name in %r:" % (list(names),),
+        "    try:",
+        "        __import__(name)",
+        "    except Exception:",
+        "        pass",
+        "files = []",
+        "for module in list(sys.modules.values()):",
+        "    path = getattr(module, '__file__', None) or ''",
+        "    if path.lower().endswith('.pyd'):",
+        "        files.append(path)",
+        "sys.stdout.write(json.dumps(files))",
+    ))
+    try:
+        completed = subprocess.run([sys.executable, "-I", "-s", "-S", "-c", code],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    try:
+        payload = json.loads(completed.stdout.decode("utf-8", "replace").strip())
+    except ValueError:
+        return set()
+    found = set()
+    for path in payload:
+        if not isinstance(path, str) or not os.path.isfile(path):
+            continue
+        normal = os.path.normcase(os.path.normpath(path))
+        for root in roots:
+            if normal.startswith(os.path.normcase(os.path.normpath(root))):
+                found.add(os.path.normpath(path))
+                break
+    return found
+
+
+def discover_runtime_roots(env, main_script, extra_spec=""):
+    roots = set()
+    errors = []
+    queue = []
+    seen_modules = set()
+    seen_files = set()
+    module_name = os.path.splitext(os.path.basename(main_script))[0]
+
+    extras = set()
+    for item in split_runtime_spec(extra_spec):
+        if item.lower().endswith((".pyd", ".dll")):
+            raw = os.path.normpath(item)
+            found = None
+            if os.path.isabs(raw):
+                found = raw if os.path.isfile(raw) else None
+            else:
+                for base in (env.prefix, env.dll_dir):
+                    candidate = os.path.join(base, raw)
+                    if os.path.isfile(candidate):
+                        found = candidate
+                        break
+            if found:
+                roots.add(found)
+            else:
+                errors.append("extra runtime file not found: " + item)
+        else:
+            extras.add(item)
+            queue.append(item)
+
+    for name in scan_imports(env, main_script, module_name, False):
+        queue.append(name)
+
+    if sys.platform == "win32":
+        queue.extend((
+            "_asyncio", "_overlapped", "_multiprocessing", "_winapi",
+            "select", "_socket", "unicodedata",
+        ))
+
+    queue.extend((
+        "pyexpat", "_elementtree", "_decimal", "_hashlib", "_uuid",
+        "_statistics",
+    ))
+
+    while queue:
+        dotted = queue.pop(0)
+        if not dotted or dotted in seen_modules:
+            continue
+        seen_modules.add(dotted)
+        if dotted == "asyncio" or dotted.startswith("asyncio."):
+            queue.extend(("_overlapped", "_asyncio"))
+        if dotted == "multiprocessing" or dotted.startswith("multiprocessing."):
+            queue.extend(("_multiprocessing", "_winapi"))
+        kind, path, _root = env.resolve(dotted)
+        if kind == "builtin":
+            continue
+        if kind == "missing":
+            if dotted in extras:
+                errors.append("extra module not found: " + dotted)
+            continue
+        lower = path.lower() if path else ""
+        if lower.endswith(".pyd"):
+            if kind == "stdlib":
+                roots.add(path)
+            continue
+        if not lower.endswith(".py"):
+            continue
+        if path in seen_files:
+            continue
+        seen_files.add(path)
+        is_package = os.path.basename(path) == "__init__.py"
+        top_level_only = kind == "stdlib"
+        for name in scan_imports(env, path, dotted, is_package,
+                                 top_level_only=top_level_only):
+            queue.append(name)
+
+    roots.update(probe_extension_modules(RUNTIME_HEALTH_TARGETS,
+                                         (env.dll_dir, env.stdlib)))
+
+    return roots, errors
+
+
+def build_runtime_plan(env, roots):
+    items = split_runtime_spec(roots) if isinstance(roots, str) else list(roots)
+
+    candidates = {}
+    for base, prefix in ((env.prefix, ""), (env.dll_dir, "DLLs")):
+        if not os.path.isdir(base):
+            continue
+        for name in os.listdir(base):
+            lower = name.lower()
+            is_runtime = lower.endswith((".dll", ".pyd"))
+            if base == env.prefix and lower in ("python.exe", "pythonw.exe"):
+                is_runtime = True
+            if not is_runtime:
+                continue
+            path = os.path.join(base, name)
+            if not os.path.isfile(path):
+                continue
+            rel = posixpath.join(prefix, name) if prefix else name
+            candidates.setdefault(lower, (path, rel))
+
+    def locate(item):
+        raw = os.path.normpath(item)
+        if os.path.isabs(raw):
+            found = raw if os.path.isfile(raw) else None
+        else:
+            found = None
+            for base in (env.prefix, env.dll_dir):
+                for suffix in ("", ".dll", ".pyd", ".exe"):
+                    candidate = os.path.join(base, raw + suffix)
+                    if os.path.isfile(candidate):
+                        found = candidate
+                        break
+                if found:
+                    break
+        if not found:
+            return None, "not found: " + item
+        hit = candidates.get(os.path.basename(found).lower())
+        if hit is None:
+            return None, "not a runtime DLL/pyd: " + item
+        return hit, None
+
+    errors = []
+    seeds = []
+    for name in ("python.exe", "pythonw.exe", "python3.dll",
+                 "python%s.dll" % env.version_tag,
+                 "vcruntime140.dll", "vcruntime140_1.dll"):
+        hit = candidates.get(name.lower())
+        if hit is not None:
+            seeds.append(hit)
+    if "python%s.dll" % env.version_tag not in candidates:
+        errors.append("runtime core missing: python%s.dll" % env.version_tag)
+    for item in items:
+        hit, error = locate(item)
+        if error:
+            errors.append(error)
+        else:
+            seeds.append(hit)
+    if errors:
+        return None, errors
+
+    plan = {"files": {}, "tcl": False}
+    seen = set()
+    queue = list(seeds)
+    while queue:
+        path, rel = queue.pop(0)
+        key = path.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        plan["files"][path] = rel
+        if os.path.basename(path).lower() == "_tkinter.pyd":
+            plan["tcl"] = True
+        for dependency in pe_imports(path):
+            hit = candidates.get(dependency)
+            if hit is not None and hit[0].lower() not in seen:
+                queue.append(hit)
+    return plan, []
+
+
+def copy_runtime(env, runtime_dir, need_tk, runtime_plan=None):
+    ensure_dir(runtime_dir)
+    ensure_dir(os.path.join(runtime_dir, "DLLs"))
+    if runtime_plan is None:
+        for name in sorted(os.listdir(env.prefix)):
+            lower = name.lower()
+            if lower in ("python.exe", "pythonw.exe") or lower.endswith(".dll"):
+                source = os.path.join(env.prefix, name)
+                if os.path.isfile(source):
+                    copy_file(source, os.path.join(runtime_dir, name))
+        copy_tree(os.path.join(env.prefix, "DLLs"), os.path.join(runtime_dir, "DLLs"))
+    else:
+        log("  + runtime DLL closure (%d files)" % len(runtime_plan["files"]))
+        for path, rel in sorted(runtime_plan["files"].items()):
+            copy_file(path, os.path.join(runtime_dir, *rel.split("/")))
+    stdlib_zip = build_stdlib_zip(env, runtime_dir)
+    tcl = os.path.join(env.prefix, "tcl")
+    need_tcl = need_tk or bool(runtime_plan and runtime_plan.get("tcl"))
+    if need_tcl and os.path.isdir(tcl):
+        copy_tree(tcl, os.path.join(runtime_dir, "tcl"))
+    pth = os.path.join(runtime_dir, "python%s._pth" % env.version_tag)
+    lines = [stdlib_zip or "Lib", "DLLs", "..", "..\\site-packages", "..\\Scripts"]
+    while True:
+        try:
+            with open(pth, "w", encoding="utf-8", newline="\r\n") as handle:
+                handle.write("\n".join(lines) + "\n")
+            break
+        except OSError:
+            break
+
+
+def copy_business(env, data_dir, source):
+    rel = os.path.relpath(source, env.script_dir)
+    if rel.startswith(".."):
+        log("  ! business module outside the script folder: %s" % source)
+        return False
+    dst = os.path.join(data_dir, rel)
+    if os.path.isdir(source):
+        copy_tree(source, dst)
+    else:
+        copy_file(source, dst)
+    return True
+
+
+RESERVED_ASSET_TOPS = {".runtime", "site-packages", ".site-packages",
+                       "Scripts", "main.py"}
+
+
+def split_asset_specs(values):
+    specs = []
+    for value in values or []:
+        for item in value.replace(";", ",").split(","):
+            item = item.strip().strip('"')
+            if item:
+                specs.append(item)
+    return specs
+
+
+def plan_assets(env, specs, output_dir):
+    base = os.path.abspath(env.script_dir)
+    output_abs = os.path.abspath(output_dir)
+    plans = []
+    errors = []
+    seen = set()
+    for spec in split_asset_specs(specs):
+        raw = spec
+        if not os.path.isabs(raw):
+            raw = os.path.join(base, raw)
+        raw = os.path.normpath(raw)
+        matches = glob.glob(raw, recursive=True)
+        if not matches:
+            errors.append("asset not found: " + spec)
+            continue
+        for match in matches:
+            full = os.path.abspath(match)
+            try:
+                rel = os.path.relpath(full, base)
+            except ValueError:
+                errors.append("asset is outside the script folder: " + spec)
+                continue
+            if rel == "." or rel == ".." or rel.startswith(".." + os.sep):
+                errors.append("asset must be inside the script folder: " + spec)
+                continue
+            rel_posix = rel.replace(os.sep, "/")
+            top = rel_posix.split("/")[0]
+            if top in RESERVED_ASSET_TOPS:
+                errors.append("asset collides with a reserved core path: " + spec)
+                continue
+            try:
+                common = os.path.commonpath([full, output_abs])
+            except ValueError:
+                common = ""
+            if os.path.normcase(common) == os.path.normcase(output_abs):
+                errors.append("asset matches the output directory: " + spec)
+                continue
+            if os.path.isdir(full):
+                try:
+                    inside = os.path.commonpath([full, output_abs])
+                except ValueError:
+                    inside = ""
+                if os.path.normcase(inside) == os.path.normcase(full):
+                    errors.append("asset contains the output directory: " + spec)
+                    continue
+            key = os.path.normcase(full)
+            if key in seen:
+                continue
+            seen.add(key)
+            plans.append((full, rel))
+    return plans, errors
+
+
+def copy_assets(env, data_dir, specs, output_dir):
+    plans, errors = plan_assets(env, specs, output_dir)
+    if errors:
+        return errors
+
+    for full, rel in plans:
+        dst = os.path.join(data_dir, rel)
+        if os.path.isdir(full):
+            copy_tree(full, dst)
+        else:
+            copy_file(full, dst)
+    if plans:
+        log("  + assets: %d path(s)" % len(plans))
+    return []
+
+
+def copy_dist(env, data_dir, dist, strip=False, pyqt5_plan=None,
+              pyside2_plan=None, pyside6_plan=None, pyqt6_plan=None,
+              nicegui_plan=None, opencv_plan=None, onnxruntime_plan=None,
+              scipy_plan=None, pywin32_plan=None,
+              scripts=False):
+    if dist.copied:
+        return
+    dist.copied = True
+    site_out = os.path.join(data_dir, "site-packages")
+    scripts_out = os.path.join(data_dir, "Scripts")
+    stripped = 0
+    minimal2 = bool(pyside2_plan and not pyside2_plan.get("full")
+                    and is_pyside2_dist(dist))
+    minimal5 = bool(pyqt5_plan and not pyqt5_plan.get("full")
+                    and is_pyqt5_dist(dist))
+    minimal6 = bool(pyside6_plan and not pyside6_plan.get("full")
+                    and is_pyside6_dist(dist))
+    minimal6p = bool(pyqt6_plan and not pyqt6_plan.get("full")
+                     and is_pyqt6_dist(dist))
+    minimal_nicegui = bool(nicegui_plan and not nicegui_plan.get("full")
+                           and is_nicegui_dist(dist))
+    minimal_opencv = bool(opencv_plan and not opencv_plan.get("full")
+                          and is_opencv_dist(dist))
+    minimal_onnxruntime = bool(
+        onnxruntime_plan and not onnxruntime_plan.get("full")
+        and is_onnxruntime_dist(dist))
+    minimal_scipy = bool(scipy_plan and not scipy_plan.get("full")
+                         and is_scipy_dist(dist))
+    minimal_pywin32 = bool(pywin32_plan and not pywin32_plan.get("full")
+                           and is_pywin32_dist(dist))
+    if dist.files:
+        for entry in dist.files:
+            rel = posixpath.normpath(entry.replace("\\", "/"))
+            if minimal5:
+                if not pyqt5_allows(rel, pyqt5_plan):
+                    stripped += 1
+                    continue
+            elif minimal2:
+                if not pyside2_allows(rel, pyside2_plan):
+                    stripped += 1
+                    continue
+            elif minimal6:
+                if not pyside6_allows(rel, pyside6_plan):
+                    stripped += 1
+                    continue
+            elif minimal6p:
+                if not pyqt6_allows(rel, pyqt6_plan):
+                    stripped += 1
+                    continue
+            elif minimal_nicegui:
+                if not nicegui_allows(rel, nicegui_plan):
+                    stripped += 1
+                    continue
+            elif minimal_opencv:
+                if not opencv_allows(rel, opencv_plan):
+                    stripped += 1
+                    continue
+                if strip and strip_payload(rel):
+                    stripped += 1
+                    continue
+            elif minimal_onnxruntime:
+                if not onnxruntime_allows(rel, onnxruntime_plan):
+                    stripped += 1
+                    continue
+                if strip and strip_payload(rel):
+                    stripped += 1
+                    continue
+            elif minimal_scipy:
+                if not scipy_allows(rel, scipy_plan):
+                    stripped += 1
+                    continue
+                if strip and strip_payload(rel):
+                    stripped += 1
+                    continue
+            elif minimal_pywin32:
+                if not pywin32_allows(rel, pywin32_plan):
+                    stripped += 1
+                    continue
+                if strip and strip_payload(rel):
+                    stripped += 1
+                    continue
+            elif strip and strip_payload(rel):
+                stripped += 1
+                continue
+            if rel.startswith("__pycache__") or "/__pycache__/" in rel:
+                continue
+            source = os.path.join(dist.site_root, *rel.split("/"))
+            if not os.path.isfile(source):
+                continue
+            if rel.startswith("../Scripts/") or rel.startswith("Scripts/"):
+                if not scripts:
+                    continue
+                dest = os.path.join(scripts_out, posixpath.basename(rel))
+                copy_file(source, dest)
+            elif rel.startswith(".."):
+                continue
+            else:
+                dest = os.path.join(site_out, *rel.split("/"))
+                copy_file(source, dest)
+    else:
+        if strip:
+            skip_dirs = STRIP_TEST_DIRS | STRIP_DEV_DIRS | {"__pycache__"}
+            skip_file = lambda name: name.lower().endswith(STRIP_DEV_SUFFIXES)
+        else:
+            skip_dirs = {"__pycache__"}
+            skip_file = None
+        for top in sorted(dist.top_level):
+            source = os.path.join(dist.site_root, top)
+            if os.path.isdir(source):
+                copy_tree(source, os.path.join(site_out, top),
+                          skip_any=skip_dirs, skip_file=skip_file)
+            elif os.path.isfile(source + ".py"):
+                copy_file(source + ".py", os.path.join(site_out, top + ".py"))
+    if stripped:
+        suffix = " (%s %d files)" % (
+            "minimal" if (minimal2 or minimal5 or minimal6 or minimal6p
+                          or minimal_nicegui or minimal_opencv
+                          or minimal_onnxruntime
+                          or minimal_scipy or minimal_pywin32)
+            else "stripped", stripped)
+    else:
+        suffix = ""
+    log("  + dist %s %s%s" % (dist.name, dist.version, suffix))
+
+
+def copy_dist_closure(env, data_dir, dist, strip=False, scripts=False):
+    queue = [dist]
+    seen = set()
+    copied = []
+    while queue:
+        item = queue.pop(0)
+        key = (item.site_root, norm_dist(item.name))
+        if key in seen:
+            continue
+        seen.add(key)
+        if not item.copied:
+            copy_dist(env, data_dir, item, strip=strip, scripts=scripts)
+            copied.append(item.name)
+        for requirement in item.requires:
+            other = env.by_name.get(norm_dist(requirement))
+            if other is not None:
+                queue.append(other)
+    return copied
+
+
+def scan_dist_imports(env, dist):
+    names = set()
+    for top in dist.top_level:
+        base = os.path.join(dist.site_root, top)
+        init = os.path.join(base, "__init__.py")
+        single = os.path.join(dist.site_root, top + ".py")
+        if os.path.isfile(init):
+            names |= scan_imports(env, init, top, True, top_level_only=True)
+        elif os.path.isfile(single):
+            names |= scan_imports(env, single, top, False, top_level_only=True)
+    return names
+
+
+def entry_point_names(dist):
+    names = set()
+    text = read_text(os.path.join(dist.info_dir, "entry_points.txt"))
+    section = None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        if section in ("console_scripts", "gui_scripts") and "=" in line:
+            names.add(line.split("=", 1)[0].strip())
+    return names
+
+
+def collect(env, data_dir, main_script, errors, dry_run=False,
+            strip=False, pyqt5_minimal=False, pyside2_minimal=False,
+            pyside6_minimal=False, pyqt6_minimal=False, nicegui_minimal=False,
+            opencv_minimal=False, onnxruntime_minimal=False,
+            scipy_minimal=False, pywin32_minimal=False, scripts=False):
+    business_queue = []
+    dist_queue = []
+    seen_business = set()
+    seen_dists = set()
+    used_pyqt5 = set()
+    used_pyside2 = set()
+    used_pyside6 = set()
+    used_pyqt6 = set()
+    used_nicegui = set()
+    used_scipy = set()
+    used_pywin32 = set()
+    deferred_pyqt5 = []
+    deferred_pyside2 = []
+    deferred_pyside6 = []
+    deferred_pyqt6 = []
+    deferred_nicegui = []
+    deferred_opencv = []
+    deferred_onnxruntime = []
+    deferred_scipy = []
+    deferred_pywin32 = []
+    warnings = []
+    copied_scripts = set()
+
+    def enqueue_module(dotted, strict=False):
+        kind, path, root = env.resolve(dotted)
+        if kind in ("builtin", "stdlib"):
+            return
+        if kind == "business":
+            if path in seen_business:
+                return
+            seen_business.add(path)
+            business_queue.append((dotted, path))
+            return
+        if kind == "site":
+            if dotted == "PyQt5" or dotted.startswith("PyQt5."):
+                used_pyqt5.add(dotted)
+            if dotted == "PySide2" or dotted.startswith("PySide2."):
+                used_pyside2.add(dotted)
+            if dotted == "PySide6" or dotted.startswith("PySide6."):
+                used_pyside6.add(dotted)
+            if dotted == "PyQt6" or dotted.startswith("PyQt6."):
+                used_pyqt6.add(dotted)
+            if dotted == "nicegui" or dotted.startswith("nicegui."):
+                used_nicegui.add(dotted)
+            if dotted == "scipy" or dotted.startswith("scipy."):
+                used_scipy.add(dotted)
+            owner = env.owner_of_module(dotted, path, root)
+            if owner is None:
+                errors.append("cannot find dist-info for %s" % dotted)
+                return
+            if is_pywin32_dist(owner):
+                used_pywin32.add(dotted.split(".")[0])
+            enqueue_dist(owner)
+            return
+        if strict:
+            errors.append("dependency not installed: %s" % dotted)
+        else:
+            warnings.append("unresolved import: %s" % dotted)
+
+    def enqueue_dist(dist):
+        key = (dist.site_root, norm_dist(dist.name))
+        if key in seen_dists:
+            return
+        seen_dists.add(key)
+        dist_queue.append(dist)
+
+    module_name = os.path.splitext(os.path.basename(main_script))[0]
+    for name in scan_imports(env, main_script, module_name, False):
+        enqueue_module(name, strict=True)
+
+    while business_queue:
+        dotted, source = business_queue.pop(0)
+        if not dry_run:
+            if not copy_business(env, data_dir, source):
+                continue
+        if os.path.isdir(source):
+            for full, rel in iter_py(source):
+                parts = rel[:-3].split(os.sep)
+                is_package = parts[-1] == "__init__"
+                if is_package:
+                    parts = parts[:-1]
+                    sub_name = dotted + ("." + ".".join(parts) if parts else "")
+                else:
+                    sub_name = dotted + "." + ".".join(parts)
+                for name in scan_imports(env, full, sub_name, is_package):
+                    enqueue_module(name)
+        else:
+            for name in scan_imports(env, source, dotted, False):
+                enqueue_module(name)
+
+    while dist_queue:
+        dist = dist_queue.pop(0)
+        if not dry_run:
+            if pyqt5_minimal and is_pyqt5_dist(dist):
+                deferred_pyqt5.append(dist)
+            elif pyside2_minimal and is_pyside2_dist(dist):
+                deferred_pyside2.append(dist)
+            elif pyside6_minimal and is_pyside6_dist(dist):
+                deferred_pyside6.append(dist)
+            elif pyqt6_minimal and is_pyqt6_dist(dist):
+                deferred_pyqt6.append(dist)
+            elif nicegui_minimal and is_nicegui_dist(dist):
+                deferred_nicegui.append(dist)
+            elif opencv_minimal and is_opencv_dist(dist):
+                deferred_opencv.append(dist)
+            elif onnxruntime_minimal and is_onnxruntime_dist(dist):
+                deferred_onnxruntime.append(dist)
+            elif scipy_minimal and is_scipy_dist(dist):
+                deferred_scipy.append(dist)
+            elif pywin32_minimal and is_pywin32_dist(dist):
+                deferred_pywin32.append(dist)
+            else:
+                copy_dist(env, data_dir, dist, strip=strip, scripts=scripts)
+        for req in dist.requires:
+            other = env.by_name.get(norm_dist(req))
+            if other is None:
+                errors.append("missing requirement %s of %s" % (req, dist.name))
+            else:
+                enqueue_dist(other)
+        for name in scan_dist_imports(env, dist):
+            kind, path, root = env.resolve(name)
+            if kind == "site":
+                owner = env.owner_of_module(name, path, root)
+                if owner is None:
+                    warnings.append("no dist owner for %s (from %s)" % (name, dist.name))
+                elif not owner.copied:
+                    enqueue_dist(owner)
+            elif kind == "business":
+                enqueue_module(name)
+            elif kind == "missing":
+                continue
+        if scripts and not dry_run:
+            for name_ in sorted(entry_point_names(dist)):
+                for scripts_root in env.script_dirs():
+                    for suffix in (".exe", ".py", "-script.py"):
+                        source = os.path.join(scripts_root, name_ + suffix)
+                        if os.path.isfile(source) and source not in copied_scripts:
+                            copied_scripts.add(source)
+                            copy_file(source, os.path.join(data_dir, "Scripts", os.path.basename(source)))
+
+    if not dry_run and deferred_pyqt5:
+        plan = build_pyqt5_plan(env, used_pyqt5) if pyqt5_minimal else None
+        for dist in deferred_pyqt5:
+            copy_dist(env, data_dir, dist, strip=strip, pyqt5_plan=plan,
+                      scripts=scripts)
+
+    if not dry_run and deferred_pyside2:
+        plan = (build_pyside2_plan(env, used_pyside2)
+                if pyside2_minimal else None)
+        for dist in deferred_pyside2:
+            copy_dist(env, data_dir, dist, strip=strip, pyside2_plan=plan,
+                      scripts=scripts)
+
+    if not dry_run and deferred_pyside6:
+        plan = (build_pyside6_plan(env, used_pyside6)
+                if pyside6_minimal else None)
+        for dist in deferred_pyside6:
+            copy_dist(env, data_dir, dist, strip=strip, pyside6_plan=plan,
+                      scripts=scripts)
+
+    if not dry_run and deferred_pyqt6:
+        plan = (build_pyqt6_plan(env, used_pyqt6)
+                if pyqt6_minimal else None)
+        for dist in deferred_pyqt6:
+            copy_dist(env, data_dir, dist, strip=strip, pyqt6_plan=plan,
+                      scripts=scripts)
+
+    if not dry_run and deferred_nicegui:
+        plan = build_nicegui_plan(env) if nicegui_minimal else None
+        for dist in deferred_nicegui:
+            copy_dist(env, data_dir, dist, strip=strip, nicegui_plan=plan,
+                      scripts=scripts)
+
+    features = None
+    if not dry_run and (deferred_opencv or deferred_onnxruntime):
+        features = scan_business_features(env, data_dir)
+
+    if not dry_run and deferred_opencv:
+        plan = build_opencv_plan(env, features) if opencv_minimal else None
+        for dist in deferred_opencv:
+            copy_dist(env, data_dir, dist, strip=strip, opencv_plan=plan,
+                      scripts=scripts)
+
+    if not dry_run and deferred_onnxruntime:
+        plan = (build_onnxruntime_plan(env, features)
+                if onnxruntime_minimal else None)
+        for dist in deferred_onnxruntime:
+            copy_dist(env, data_dir, dist, strip=strip,
+                      onnxruntime_plan=plan, scripts=scripts)
+
+    if not dry_run and deferred_scipy:
+        plan = build_scipy_plan(env, used_scipy) if scipy_minimal else None
+        for dist in deferred_scipy:
+            copy_dist(env, data_dir, dist, strip=strip, scipy_plan=plan,
+                      scripts=scripts)
+
+    if not dry_run and deferred_pywin32:
+        plan = build_pywin32_plan(env, used_pywin32) if pywin32_minimal else None
+        for dist in deferred_pywin32:
+            copy_dist(env, data_dir, dist, strip=strip, pywin32_plan=plan,
+                      scripts=scripts)
+
+    return warnings
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="packgo",
+        description="Package a Python script into a PackGo project.")
+    parser.add_argument("script", help="entry .py file")
+    parser.add_argument("--packgo-launcher", default=None,
+                        help=argparse.SUPPRESS)
+    parser.add_argument("--packgo-helper", default=None,
+                        help=argparse.SUPPRESS)
+    parser.add_argument("--out", default=None,
+                        help="output folder (default: <script_dir>/<name>)")
+    parser.add_argument("--name", default=None,
+                        help="project name (default: script stem)")
+    parser.add_argument("--icon", default=None, metavar="PATH",
+                        help="icon for the generated exe (.ico, .png, .jpg, "
+                             ".bmp, .tga or .gif); no icon when omitted")
+    parser.add_argument("--force", action="store_true",
+                        help="overwrite an existing output folder")
+    parser.add_argument("--strip", action="store_true",
+                        help="drop .dist-info, test/dev folders, PDB symbols, "
+                             "import libraries and C headers")
+    parser.add_argument("--pyqt5-minimal", action="store_true",
+                        help="copy only the PyQt5/Qt5 files the imports need")
+    parser.add_argument("--pyside2-minimal", action="store_true",
+                        help="copy only the PySide2/Qt5 files the imports need")
+    parser.add_argument("--pyside6-minimal", action="store_true",
+                        help="copy only the PySide6/Qt6 files the imports need")
+    parser.add_argument("--pyqt6-minimal", action="store_true",
+                        help="copy only the PyQt6/Qt6 files the imports need")
+    parser.add_argument("--nicegui-minimal", action="store_true",
+                        help="drop unused optional NiceGUI element bundles")
+    parser.add_argument("--opencv-minimal", action="store_true",
+                        help="drop OpenCV's FFmpeg backend and cv2/data when "
+                             "the business sources do not use video or data")
+    parser.add_argument("--onnxruntime-minimal", action="store_true",
+                        help="keep only the ONNX Runtime provider DLLs the "
+                             "business sources can select")
+    parser.add_argument("--scipy-minimal", action="store_true",
+                        help="keep only the SciPy subpackages reached from "
+                             "the imported modules")
+    parser.add_argument("--pywin32-minimal", action="store_true",
+                        help="drop win32com/pythonwin unless imported")
+    parser.add_argument("--flet-client", action="store_true",
+                        help="bundle the Flet desktop client from its default "
+                             "~/.flet/client cache; run the app once first")
+    parser.add_argument("--runtime-dlls", nargs="?", const="", default=None,
+                        metavar="MODULES",
+                        help="trim .runtime to the extension modules actually "
+                             "imported; optional comma-separated extra module "
+                             "names (ssl,sqlite3) for dynamic imports")
+    parser.add_argument("--assets", action="append", default=[], metavar="PATH",
+                        help="copy a file, directory or glob relative to the "
+                             "script directory into core; repeatable and "
+                             "comma-separated lists are accepted")
+    parser.add_argument("--scripts", action="store_true",
+                        help="copy pip console/gui entry points into "
+                             "core/Scripts; the launcher rewrites their "
+                             "interpreter shebang at startup. Off by default")
+    parser.add_argument("--require-admin", action="store_true",
+                        help="relaunch the generated exe elevated through "
+                             "UAC when it is not running as administrator")
+    args = parser.parse_args(argv)
+
+    if not os.path.isfile(args.script):
+        log("error: script not found: %s" % args.script)
+        return 2
+    launcher = args.packgo_launcher
+    if not launcher:
+        log("error: internal launcher path is missing")
+        return 2
+    launcher = os.path.abspath(launcher)
+    if not os.path.isfile(launcher):
+        log("error: PackGo.exe not found: %s" % launcher)
+        return 2
+    helper = args.packgo_helper
+    if not helper:
+        log("error: internal helper path is missing")
+        return 2
+    helper = os.path.abspath(helper)
+    if not os.path.isfile(helper):
+        log("error: packgo_pack.exe not found: %s" % helper)
+        return 2
+    icon_path = os.path.abspath(args.icon) if args.icon else None
+    if icon_path is not None and not os.path.isfile(icon_path):
+        log("error: icon not found: %s" % icon_path)
+        return 2
+
+    script = os.path.abspath(args.script)
+    stem = os.path.splitext(os.path.basename(script))[0]
+    name = args.name or stem
+    out_dir = os.path.abspath(args.out or os.path.join(os.path.dirname(script), name))
+    if os.path.isdir(out_dir):
+        if not args.force:
+            log("error: output already exists: %s (use --force)" % out_dir)
+            return 2
+        shutil.rmtree(out_dir)
+    data_dir = os.path.join(out_dir, "core")
+    ensure_dir(data_dir)
+    if args.scripts:
+        ensure_dir(os.path.join(data_dir, "Scripts"))
+    ensure_dir(os.path.join(data_dir, "site-packages"))
+
+    site_dirs = []
+    candidates = list(site.getsitepackages()) + [site.getusersitepackages()]
+    for path in candidates:
+        if os.path.isdir(path) and path not in site_dirs:
+            site_dirs.append(path)
+
+    env = Environment(script, site_dirs, launcher)
+    log("python  : %s (%s)" % (sys.executable, sys.version.split()[0]))
+    log("script  : %s" % script)
+    log("output  : %s" % out_dir)
+    log("site    : %s" % ", ".join(site_dirs))
+    log("scripts : %s" % ("yes" if args.scripts else "no (use --scripts to include entry points)"))
+
+    need_tk = False
+    try:
+        tree = ast.parse(read_text(script), filename=script)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import) and any(a.name == "tkinter" for a in node.names):
+                need_tk = True
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("tkinter"):
+                need_tk = True
+    except SyntaxError:
+        pass
+
+    log("- check dependencies")
+    errors = []
+    warnings = collect(env, data_dir, script, errors, dry_run=True,
+                       strip=args.strip, pyqt5_minimal=args.pyqt5_minimal,
+                       pyside2_minimal=args.pyside2_minimal,
+                       pyside6_minimal=args.pyside6_minimal,
+                       pyqt6_minimal=args.pyqt6_minimal,
+                       nicegui_minimal=args.nicegui_minimal,
+                       opencv_minimal=args.opencv_minimal,
+                       onnxruntime_minimal=args.onnxruntime_minimal,
+                       scipy_minimal=args.scipy_minimal,
+                       pywin32_minimal=args.pywin32_minimal,
+                       scripts=args.scripts)
+    if errors:
+        for item in errors:
+            log("  ! " + item)
+        return discard_output(
+            out_dir, 3, "dependency check failed; install the packages for "
+                        "this interpreter or pass --python <python.exe>")
+
+    log("- runtime")
+    runtime_plan = None
+    if args.runtime_dlls is not None:
+        extra = args.runtime_dlls or ""
+        roots, runtime_errors = discover_runtime_roots(env, script, extra)
+        if runtime_errors:
+            for item in runtime_errors:
+                log("  ! " + item)
+            return discard_output(out_dir, 2, "runtime module discovery failed")
+        names = ", ".join(sorted(os.path.basename(p) for p in roots)) or "(core only)"
+        log("  + runtime modules: " + names)
+        runtime_plan, plan_errors = build_runtime_plan(env, roots)
+        if plan_errors:
+            for item in plan_errors:
+                log("  ! " + item)
+            return discard_output(out_dir, 2, "runtime DLL closure failed")
+    copy_runtime(env, os.path.join(data_dir, ".runtime"), need_tk,
+                 runtime_plan=runtime_plan)
+
+    log("- business + third-party")
+    errors = []
+    warnings = collect(env, data_dir, script, errors,
+                       strip=args.strip, pyqt5_minimal=args.pyqt5_minimal,
+                       pyside2_minimal=args.pyside2_minimal,
+                       pyside6_minimal=args.pyside6_minimal,
+                       pyqt6_minimal=args.pyqt6_minimal,
+                       nicegui_minimal=args.nicegui_minimal,
+                       opencv_minimal=args.opencv_minimal,
+                       onnxruntime_minimal=args.onnxruntime_minimal,
+                       scipy_minimal=args.scipy_minimal,
+                       pywin32_minimal=args.pywin32_minimal,
+                       scripts=args.scripts)
+
+    flet_dist = env.by_name.get("flet")
+    flet_desktop = env.by_name.get("flet-desktop")
+    if (flet_dist is not None and flet_dist.copied
+            and flet_desktop is not None and not flet_desktop.copied):
+        copied = copy_dist_closure(env, data_dir, flet_desktop,
+                                   strip=args.strip, scripts=args.scripts)
+        if copied:
+            log("  + flet desktop support: %s" % ", ".join(copied))
+
+    if args.flet_client:
+        if flet_desktop is None:
+            log("  ! --flet-client: flet-desktop is not installed for this interpreter")
+            return discard_output(
+                out_dir, 3, "Flet desktop package is missing; install flet[desktop]")
+        if not flet_desktop.copied:
+            copied = copy_dist_closure(env, data_dir, flet_desktop,
+                                       strip=args.strip, scripts=args.scripts)
+            if copied:
+                log("  + flet desktop support: %s" % ", ".join(copied))
+        try:
+            bundle_flet_client(env, data_dir, flet_desktop)
+        except (OSError, ValueError, zipfile.BadZipFile) as exc:
+            log("  ! " + str(exc))
+            return discard_output(out_dir, 2, "Flet client bundle failed")
+
+    log("- assets")
+    asset_errors = copy_assets(env, data_dir, args.assets, out_dir)
+    if asset_errors:
+        for item in asset_errors:
+            log("  ! " + item)
+        return discard_output(out_dir, 2, "asset copy failed")
+
+    log("- entry script")
+    copy_file(script, os.path.join(data_dir, "main.py"))
+
+    log("- launcher")
+    exe_path = os.path.join(out_dir, name + ".exe")
+    copy_file(launcher, exe_path)
+    try:
+        _apply_icon(exe_path, icon_path, helper)
+        if icon_path is not None:
+            log("  + icon: %s" % icon_path)
+        if args.require_admin:
+            _set_require_admin(exe_path, helper)
+            log("  + require-admin: enabled")
+    except (OSError, ValueError, RuntimeError) as exc:
+        log("  ! " + str(exc))
+        return discard_output(out_dir, 2, "launcher update failed")
+
+    for warning in warnings:
+        log("  ! " + warning)
+
+    count = 0
+    total = 0
+    for root, dirs, files in os.walk(out_dir):
+        for item in files:
+            count += 1
+            try:
+                total += os.path.getsize(os.path.join(root, item))
+            except OSError:
+                pass
+    log("done: %s (%d files, %.1f MB)" % (out_dir, count, total / 1048576.0))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

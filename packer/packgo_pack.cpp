@@ -1,0 +1,542 @@
+// packgo_pack.cpp - 打包器命令行外壳：内嵌 packgo_pack.py 并交给 python 执行，
+// 同时负责写入 exe 图标与管理员权限标记资源。
+
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+
+#include <windows.h>
+#include <shellapi.h>
+
+#include <string>
+#include <vector>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <cwctype>
+
+#include "pack_code.h"
+#include "packgo_icon.h"
+
+#ifndef PACKGO_PACK_VERSION
+#define PACKGO_PACK_VERSION "1.0"
+#endif
+
+namespace {
+
+const wchar_t kLauncherName[] = L"PackGo.exe";
+
+std::wstring join_path(const std::wstring &dir, const std::wstring &name) {
+    if (dir.empty()) return name;
+    wchar_t tail = dir[dir.size() - 1];
+    if (tail == L'\\' || tail == L'/') return dir + name;
+    return dir + L"\\" + name;
+}
+
+bool file_exists(const std::wstring &path) {
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+bool dir_exists(const std::wstring &path) {
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+std::wstring exe_path() {
+    wchar_t buffer[MAX_PATH * 4];
+    DWORD got = GetModuleFileNameW(nullptr, buffer, static_cast<DWORD>(sizeof(buffer) / sizeof(buffer[0])));
+    if (got == 0) return std::wstring();
+    return std::wstring(buffer, got);
+}
+
+std::wstring exe_dir() {
+    std::wstring path = exe_path();
+    size_t pos = path.find_last_of(L"\\/");
+    return pos == std::wstring::npos ? std::wstring() : path.substr(0, pos);
+}
+
+std::wstring quote(const std::wstring &arg) {
+    if (arg.empty()) return L"\"\"";
+    bool need = false;
+    for (wchar_t c : arg) {
+        if (c == L' ' || c == L'\t' || c == L'"') {
+            need = true;
+            break;
+        }
+    }
+    if (!need) return arg;
+    std::wstring out;
+    out.push_back(L'"');
+    int backslashes = 0;
+    for (wchar_t c : arg) {
+        if (c == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        if (c == L'"') {
+            out.append(static_cast<size_t>(backslashes) * 2 + 1, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else {
+            out.append(static_cast<size_t>(backslashes), L'\\');
+            backslashes = 0;
+            out.push_back(c);
+        }
+    }
+    out.append(static_cast<size_t>(backslashes) * 2, L'\\');
+    out.push_back(L'"');
+    return out;
+}
+
+std::string wide_to_utf8(const std::wstring &text) {
+    if (text.empty()) return std::string();
+    int size = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+                                   nullptr, 0, nullptr, nullptr);
+    std::string out(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+                        out.data(), size, nullptr, nullptr);
+    return out;
+}
+
+void report_error(const std::wstring &message) {
+    fprintf(stderr, "%s\n", wide_to_utf8(message).c_str());
+    fflush(stderr);
+    if (GetStdHandle(STD_ERROR_HANDLE) == nullptr || GetStdHandle(STD_ERROR_HANDLE) == INVALID_HANDLE_VALUE) {
+        MessageBoxW(nullptr, message.c_str(), L"packgo_pack", MB_ICONERROR | MB_OK);
+    }
+}
+
+std::vector<std::wstring> arguments() {
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::vector<std::wstring> out;
+    if (!argv) return out;
+    for (int i = 1; i < argc; ++i) out.push_back(argv[i]);
+    LocalFree(argv);
+    return out;
+}
+
+
+std::string run_capture(const std::wstring &command) {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE read_end = nullptr;
+    HANDLE write_end = nullptr;
+    if (!CreatePipe(&read_end, &write_end, &sa, 0)) return std::string();
+    SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = write_end;
+    si.hStdError = write_end;
+
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> buffer(command.begin(), command.end());
+    buffer.push_back(L'\0');
+    BOOL ok = CreateProcessW(nullptr, buffer.data(), nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(write_end);
+    std::string output;
+    if (ok) {
+        char chunk[4096];
+        DWORD got = 0;
+        while (ReadFile(read_end, chunk, sizeof(chunk), &got, nullptr) && got > 0) {
+            output.append(chunk, got);
+        }
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    CloseHandle(read_end);
+    return output;
+}
+
+
+std::wstring trim_spaces(const std::wstring &text) {
+    size_t first = text.find_first_not_of(L" \t\r\n");
+    if (first == std::wstring::npos) return std::wstring();
+    size_t last = text.find_last_not_of(L" \t\r\n");
+    return text.substr(first, last - first + 1);
+}
+
+std::wstring read_reg_string(HKEY root, const std::wstring &subkey, const std::wstring &value_name) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, subkey.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS) return std::wstring();
+    wchar_t buffer[MAX_PATH * 4];
+    DWORD size = sizeof(buffer);
+    DWORD type = 0;
+    std::wstring out;
+    if (RegQueryValueExW(key, value_name.c_str(), nullptr, &type,
+                         reinterpret_cast<LPBYTE>(buffer), &size) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        out.assign(buffer);
+    }
+    RegCloseKey(key);
+    if (type == REG_EXPAND_SZ) {
+        wchar_t expanded[MAX_PATH * 4];
+        if (ExpandEnvironmentStringsW(out.c_str(), expanded,
+                                      static_cast<DWORD>(sizeof(expanded) / sizeof(expanded[0])))) {
+            out.assign(expanded);
+        }
+    }
+    return out;
+}
+
+std::wstring lower_basename(const std::wstring &path) {
+    size_t pos = path.find_last_of(L"\\/");
+    std::wstring name = pos == std::wstring::npos ? path : path.substr(pos + 1);
+    for (wchar_t &c : name) c = static_cast<wchar_t>(towlower(c));
+    return name;
+}
+
+std::wstring python_on_path() {
+    wchar_t path_env[32768];
+    DWORD size = GetEnvironmentVariableW(L"PATH", path_env, 32768);
+    if (size == 0 || size >= 32768) return std::wstring();
+    std::wstring text(path_env, size);
+    size_t start = 0;
+    while (start <= text.size()) {
+        size_t end = text.find(L';', start);
+        std::wstring dir = text.substr(start, end == std::wstring::npos ? std::wstring::npos : end - start);
+        dir = trim_spaces(dir);
+        if (!dir.empty()) {
+            if (dir.size() >= 2 && dir.front() == L'"' && dir.back() == L'"') {
+                dir = dir.substr(1, dir.size() - 2);
+            }
+            std::wstring exe = join_path(dir, L"python.exe");
+            if (file_exists(exe)) return exe;
+        }
+        if (end == std::wstring::npos) break;
+        start = end + 1;
+    }
+    return std::wstring();
+}
+
+std::wstring python_from_association() {
+    std::wstring progid = read_reg_string(HKEY_CLASSES_ROOT, L".py", L"");
+    progid = trim_spaces(progid);
+    if (progid.empty()) return std::wstring();
+    std::wstring command = read_reg_string(HKEY_CLASSES_ROOT, progid + L"\\shell\\open\\command", L"");
+    command = trim_spaces(command);
+    if (command.empty()) return std::wstring();
+
+    std::wstring exe;
+    if (command[0] == L'"') {
+        size_t close = command.find(L'"', 1);
+        if (close == std::wstring::npos) return std::wstring();
+        exe = command.substr(1, close - 1);
+    } else {
+        size_t space = command.find_first_of(L" \t");
+        exe = command.substr(0, space == std::wstring::npos ? std::wstring::npos : space);
+    }
+    if (exe.empty() || !file_exists(exe)) return std::wstring();
+
+    std::wstring name = lower_basename(exe);
+    if (name == L"py.exe" || name == L"pyw.exe") {
+        std::string out = run_capture(quote(exe) + L" -c " +
+                                      quote(L"import sys;print(sys.executable)"));
+        std::wstring text(out.begin(), out.end());
+        size_t end = text.find_first_of(L"\r\n");
+        if (end != std::wstring::npos) text = text.substr(0, end);
+        text = trim_spaces(text);
+        if (!text.empty() && file_exists(text)) return text;
+        return std::wstring();
+    }
+    return exe;
+}
+
+std::wstring choose_python(const std::wstring &forced, bool verbose) {
+    if (!forced.empty()) {
+        std::wstring full = forced;
+        if (!file_exists(full) && dir_exists(full)) full = join_path(full, L"python.exe");
+        if (!file_exists(full)) {
+            report_error(L"--python not found: " + forced);
+            return std::wstring();
+        }
+        return full;
+    }
+    wchar_t env_value[MAX_PATH * 2];
+    if (GetEnvironmentVariableW(L"PACKGO_PYTHON", env_value,
+                                static_cast<DWORD>(sizeof(env_value) / sizeof(env_value[0]))) > 0) {
+        std::wstring full = env_value;
+        if (!file_exists(full) && dir_exists(full)) full = join_path(full, L"python.exe");
+        if (file_exists(full)) return full;
+    }
+
+    std::wstring python = python_on_path();
+    std::wstring source = L"PATH";
+    if (python.empty()) {
+        python = python_from_association();
+        source = L".py association";
+    }
+    if (python.empty()) {
+        report_error(L"python.exe not found on PATH and no usable .py association; "
+                     L"pass --python <python.exe>");
+        return std::wstring();
+    }
+    if (verbose) fprintf(stderr, "using %ls (%ls)\n", python.c_str(), source.c_str());
+    return python;
+}
+
+
+int run_core(const std::wstring &python, const std::vector<std::wstring> &forward) {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE read_end = nullptr;
+    HANDLE write_end = nullptr;
+    if (!CreatePipe(&read_end, &write_end, &sa, 0)) {
+        report_error(L"CreatePipe failed");
+        return 1;
+    }
+    SetHandleInformation(write_end, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = read_end;
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    if (si.hStdOutput == nullptr || si.hStdOutput == INVALID_HANDLE_VALUE) {
+        si.hStdOutput = GetStdHandle(STD_ERROR_HANDLE);
+    }
+
+    std::wstring command = quote(python) + L" -";
+    for (const auto &arg : forward) command += L" " + quote(arg);
+
+
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> buffer(command.begin(), command.end());
+    buffer.push_back(L'\0');
+    BOOL ok = CreateProcessW(nullptr, buffer.data(), nullptr, nullptr, TRUE, 0,
+                             nullptr, nullptr, &si, &pi);
+    CloseHandle(read_end);
+    if (!ok) {
+        CloseHandle(write_end);
+        report_error(L"cannot start " + python + L" (error " +
+                     std::to_wstring(GetLastError()) + L")");
+        return 1;
+    }
+
+    const char *parts[] = { pack_core_source() };
+    bool broken = false;
+    for (size_t part = 0; part < sizeof(parts) / sizeof(parts[0]) && !broken; ++part) {
+        const char *cursor = parts[part];
+        size_t remaining = strlen(cursor);
+        while (remaining > 0) {
+            DWORD chunk = static_cast<DWORD>(remaining > 65536 ? 65536 : remaining);
+            DWORD written = 0;
+            if (!WriteFile(write_end, cursor, chunk, &written, nullptr)) {
+                broken = true;
+                break;
+            }
+            cursor += written;
+            remaining -= written;
+        }
+    }
+    CloseHandle(write_end);
+
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code_out = 1;
+    GetExitCodeProcess(pi.hProcess, &code_out);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (broken) {
+        report_error(L"failed to feed the packer source to Python");
+        return 1;
+    }
+    return static_cast<int>(code_out);
+}
+
+std::wstring launcher_path() {
+    std::wstring path = join_path(exe_dir(), kLauncherName);
+    return file_exists(path) ? path : std::wstring();
+}
+
+
+bool set_require_admin(const std::wstring &exe_path, std::wstring &message) {
+    HANDLE update = BeginUpdateResourceW(exe_path.c_str(), FALSE);
+    if (update == nullptr) {
+        message = L"cannot open launcher for resource update (error " +
+                  std::to_wstring(GetLastError()) + L")";
+        return false;
+    }
+    const unsigned char data[] = {1};
+    if (!UpdateResourceW(update, L"PACKGO", L"REQUIRE_ADMIN", 0,
+                         const_cast<unsigned char *>(data), sizeof(data))) {
+        DWORD code = GetLastError();
+        EndUpdateResourceW(update, TRUE);
+        message = L"cannot write require-admin resource (error " +
+                  std::to_wstring(code) + L")";
+        return false;
+    }
+    if (!EndUpdateResourceW(update, FALSE)) {
+        message = L"cannot commit require-admin resource (error " +
+                  std::to_wstring(GetLastError()) + L")";
+        return false;
+    }
+    return true;
+}
+
+void print_usage() {
+    printf("packgo %s\n", PACKGO_PACK_VERSION);
+    printf("Build a self-contained PackGo project from a system Python.\n\n");
+    printf("usage: packgo [options] <script.py> [packer options]\n\n");
+    printf("options:\n");
+    printf("  --python <python.exe>  interpreter to copy from (default: the one\n");
+    printf("                         `python` resolves to on PATH)\n");
+    printf("  -v, --verbose          show which interpreter was picked\n");
+    printf("  --help                 show this help\n");
+    printf("  --version              print version\n\n");
+    printf("packer options (forwarded):\n");
+    printf("  --out <dir>            output folder (default: <script_dir>/<name>)\n");
+    printf("  --name <name>          project name (default: script stem)\n");
+    printf("  --icon PATH            icon for the generated exe\n");
+    printf("                         (.ico/.png/.jpg/.bmp/.tga/.gif); none if omitted\n");
+    printf("  --require-admin        request administrator rights on startup\n");
+    printf("                         (relaunch elevated through UAC if needed)\n");
+    printf("  --force                overwrite an existing output folder\n");
+    printf("  --strip                remove metadata, tests, dev folders, PDB\n");
+    printf("                         symbols, import libraries and C headers\n");
+    printf("  --pyqt5-minimal        copy only the PyQt5/Qt5 files imports need\n");
+    printf("  --pyside2-minimal      copy only the PySide2/Qt5 files imports need\n");
+    printf("  --pyside6-minimal      copy only the PySide6/Qt6 files imports need\n");
+    printf("  --pyqt6-minimal        copy only the PyQt6/Qt6 files imports need\n");
+    printf("  --nicegui-minimal      drop unused optional NiceGUI element bundles\n");
+    printf("  --opencv-minimal       drop unused OpenCV FFmpeg/cv2.data payload\n");
+    printf("  --onnxruntime-minimal  keep only selectable ONNX provider DLLs\n");
+    printf("  --scipy-minimal        keep only imported SciPy subpackages\n");
+    printf("  --pywin32-minimal      drop win32com/pythonwin unless imported\n");
+    printf("  --flet-client          bundle the Flet desktop client from its\n");
+    printf("                         default ~/.flet/client cache\n");
+    printf("  --runtime-dlls [MODULES]\n");
+    printf("                         trim .runtime to imported extension modules;\n");
+    printf("                         optional extra module names (ssl,sqlite3)\n");
+    printf("  --assets PATH[,PATH...]\n");
+    printf("                         copy files/dirs/globs relative to the script\n");
+    printf("                         directory into core; repeatable\n");
+    printf("  --scripts              copy pip console/gui entry points into\n");
+    printf("                         core/Scripts (launcher self-heals shebang)\n\n");
+    printf("environment:\n");
+    printf("  PACKGO_PYTHON          same as --python\n");
+}
+
+}
+
+int main() {
+    std::vector<std::wstring> raw = arguments();
+    if (!raw.empty() && raw[0] == L"--set-icon") {
+        if (raw.size() < 2 || raw.size() > 3) {
+            report_error(L"usage: packgo_pack.exe --set-icon <exe> [icon]");
+            return 2;
+        }
+        const wchar_t *icon = raw.size() == 3 ? raw[2].c_str() : nullptr;
+        wchar_t error[1024] = {};
+        int result = packgo_set_icon(raw[1].c_str(), icon, error, 1024);
+        if (result != 0) {
+            report_error(error[0] ? std::wstring(error)
+                                  : std::wstring(L"icon update failed"));
+            return result;
+        }
+        return 0;
+    }
+    if (!raw.empty() && raw[0] == L"--set-require-admin") {
+        if (raw.size() != 2) {
+            report_error(L"usage: packgo_pack.exe --set-require-admin <exe>");
+            return 2;
+        }
+        std::wstring message;
+        if (!set_require_admin(raw[1], message)) {
+            report_error(message);
+            return 1;
+        }
+        return 0;
+    }
+
+    std::wstring forced;
+    std::wstring script;
+    std::vector<std::wstring> forward;
+    bool verbose = false;
+    bool skip_as_script = false;
+
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const std::wstring &arg = raw[i];
+        if (skip_as_script) {
+            forward.push_back(arg);
+            skip_as_script = false;
+            continue;
+        }
+        if (arg == L"--help" || arg == L"-h" || arg == L"/?") {
+            print_usage();
+            return 0;
+        }
+        if (arg == L"--version") {
+            printf("packgo %s\n", PACKGO_PACK_VERSION);
+            return 0;
+        }
+        if (arg == L"--packgo-launcher" ||
+            arg.compare(0, 18, L"--packgo-launcher=") == 0 ||
+            arg == L"--packgo-helper" ||
+            arg.compare(0, 16, L"--packgo-helper=") == 0) {
+            if ((arg == L"--packgo-launcher" || arg == L"--packgo-helper") &&
+                i + 1 < raw.size()) {
+                ++i;
+            }
+            continue;
+        }
+        if (arg == L"--python") {
+            if (i + 1 < raw.size()) forced = raw[++i];
+            continue;
+        }
+        if (arg.compare(0, 9, L"--python=") == 0) {
+            forced = arg.substr(9);
+            continue;
+        }
+        if (arg == L"-v" || arg == L"--verbose") {
+            verbose = true;
+            continue;
+        }
+        if (arg == L"--out" || arg == L"--name" ||
+            arg == L"--assets" || arg == L"--icon") {
+            forward.push_back(arg);
+            skip_as_script = true;
+            continue;
+        }
+        forward.push_back(arg);
+        if (script.empty() && !arg.empty() && arg[0] != L'-') script = arg;
+    }
+
+    if (script.empty()) {
+        print_usage();
+        return 2;
+    }
+    if (!file_exists(script)) {
+        report_error(L"script not found: " + script);
+        return 2;
+    }
+
+    std::wstring launcher = launcher_path();
+    if (launcher.empty()) {
+        report_error(L"PackGo.exe not found next to packgo_pack.exe");
+        return 2;
+    }
+
+    std::wstring python = choose_python(forced, verbose);
+    if (python.empty()) return 2;
+
+    std::vector<std::wstring> core_args;
+    core_args.reserve(forward.size() + 4);
+    core_args.push_back(L"--packgo-launcher");
+    core_args.push_back(launcher);
+    core_args.push_back(L"--packgo-helper");
+    core_args.push_back(exe_path());
+    core_args.insert(core_args.end(), forward.begin(), forward.end());
+    return run_core(python, core_args);
+}
