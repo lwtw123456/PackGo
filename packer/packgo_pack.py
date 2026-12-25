@@ -53,24 +53,24 @@ def _apply_icon(exe, icon, helper):
         raise RuntimeError("icon update failed: %s" % detail)
 
 
-def _set_require_admin(exe, helper):
+def _set_marker(exe, helper, option):
     if not helper or not os.path.isfile(helper):
-        raise RuntimeError("packgo_pack.exe not found for --require-admin")
-    command = [helper, "--set-require-admin", exe]
+        raise RuntimeError("packgo_pack.exe not found for --%s" % option)
+    command = [helper, "--set-%s" % option, exe]
     try:
         completed = subprocess.run(
             command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             check=False)
     except OSError as exc:
-        raise RuntimeError("cannot run require-admin helper: %s" % exc)
+        raise RuntimeError("cannot run %s helper: %s" % (option, exc))
     if completed.returncode != 0:
         detail = completed.stderr.decode("utf-8", "replace").strip()
         if not detail:
             detail = completed.stdout.decode("utf-8", "replace").strip()
         if not detail:
             detail = "helper exited with code %d" % completed.returncode
-        raise RuntimeError("require-admin update failed: %s" % detail)
+        raise RuntimeError("%s update failed: %s" % (option, detail))
 
 
 STRIP_TEST_DIRS = {"tests", "test", "testdata", "test_data", "tests_data",
@@ -3081,6 +3081,9 @@ def main(argv=None):
     parser.add_argument("--require-admin", action="store_true",
                         help="relaunch the generated exe elevated through "
                              "UAC when it is not running as administrator")
+    parser.add_argument("--single-instance", action="store_true",
+                        help="allow only one running instance of the "
+                             "generated exe")
     args = parser.parse_args(argv)
 
     if not os.path.isfile(args.script):
@@ -3242,8 +3245,11 @@ def main(argv=None):
         if icon_path is not None:
             log("  + icon: %s" % icon_path)
         if args.require_admin:
-            _set_require_admin(exe_path, helper)
+            _set_marker(exe_path, helper, "require-admin")
             log("  + require-admin: enabled")
+        if args.single_instance:
+            _set_marker(exe_path, helper, "single-instance")
+            log("  + single-instance: enabled")
     except (OSError, ValueError, RuntimeError) as exc:
         log("  ! " + str(exc))
         return discard_output(out_dir, 2, "launcher update failed")

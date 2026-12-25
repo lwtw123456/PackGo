@@ -1,5 +1,5 @@
 // packgo_pack.cpp - 打包器命令行外壳：内嵌 packgo_pack.py 并交给 python 执行，
-// 同时负责写入 exe 图标与管理员权限标记资源。
+// 同时负责写入 exe 图标与启动器标记资源。
 
 #ifndef UNICODE
 #define UNICODE
@@ -22,7 +22,7 @@
 #include "packgo_icon.h"
 
 #ifndef PACKGO_PACK_VERSION
-#define PACKGO_PACK_VERSION "1.0"
+#define PACKGO_PACK_VERSION "1.1.0"
 #endif
 
 namespace {
@@ -361,7 +361,8 @@ std::wstring launcher_path() {
 }
 
 
-bool set_require_admin(const std::wstring &exe_path, std::wstring &message) {
+bool set_marker_resource(const std::wstring &exe_path, const wchar_t *name,
+                         const wchar_t *label, std::wstring &message) {
     HANDLE update = BeginUpdateResourceW(exe_path.c_str(), FALSE);
     if (update == nullptr) {
         message = L"cannot open launcher for resource update (error " +
@@ -369,20 +370,28 @@ bool set_require_admin(const std::wstring &exe_path, std::wstring &message) {
         return false;
     }
     const unsigned char data[] = {1};
-    if (!UpdateResourceW(update, L"PACKGO", L"REQUIRE_ADMIN", 0,
+    if (!UpdateResourceW(update, L"PACKGO", name, 0,
                          const_cast<unsigned char *>(data), sizeof(data))) {
         DWORD code = GetLastError();
         EndUpdateResourceW(update, TRUE);
-        message = L"cannot write require-admin resource (error " +
+        message = L"cannot write " + std::wstring(label) + L" resource (error " +
                   std::to_wstring(code) + L")";
         return false;
     }
     if (!EndUpdateResourceW(update, FALSE)) {
-        message = L"cannot commit require-admin resource (error " +
+        message = L"cannot commit " + std::wstring(label) + L" resource (error " +
                   std::to_wstring(GetLastError()) + L")";
         return false;
     }
     return true;
+}
+
+bool set_require_admin(const std::wstring &exe_path, std::wstring &message) {
+    return set_marker_resource(exe_path, L"REQUIRE_ADMIN", L"require-admin", message);
+}
+
+bool set_single_instance(const std::wstring &exe_path, std::wstring &message) {
+    return set_marker_resource(exe_path, L"SINGLE_INSTANCE", L"single-instance", message);
 }
 
 void print_usage() {
@@ -402,6 +411,8 @@ void print_usage() {
     printf("                         (.ico/.png/.jpg/.bmp/.tga/.gif); none if omitted\n");
     printf("  --require-admin        request administrator rights on startup\n");
     printf("                         (relaunch elevated through UAC if needed)\n");
+    printf("  --single-instance      allow only one running instance of the exe\n");
+    printf("                         (later launches exit immediately)\n");
     printf("  --force                overwrite an existing output folder\n");
     printf("  --strip                remove metadata, tests, dev folders, PDB\n");
     printf("                         symbols, import libraries and C headers\n");
@@ -454,6 +465,18 @@ int main() {
         }
         std::wstring message;
         if (!set_require_admin(raw[1], message)) {
+            report_error(message);
+            return 1;
+        }
+        return 0;
+    }
+    if (!raw.empty() && raw[0] == L"--set-single-instance") {
+        if (raw.size() != 2) {
+            report_error(L"usage: packgo_pack.exe --set-single-instance <exe>");
+            return 2;
+        }
+        std::wstring message;
+        if (!set_single_instance(raw[1], message)) {
             report_error(message);
             return 1;
         }

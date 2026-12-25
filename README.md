@@ -38,6 +38,7 @@ packgo <script.py> [options]
 | `--name NAME` | 项目名和 exe 名，默认脚本文件名 |
 | `--icon PATH` | exe 图标；支持 `.ico` 及 PNG/JPEG/BMP/TGA/GIF，不传则不带图标 |
 | `--require-admin` | 未以管理员运行时经 UAC 提权重启，并传递原参数 |
+| `--single-instance` | 同一可执行文件只允许运行一个实例，重复启动时新进程立即退出 |
 | `--force` | 覆盖已存在的输出目录 |
 | `-v` / `--verbose` | 输出最终选中的解释器 |
 | `--help` / `--version` | 帮助 / 版本 |
@@ -77,7 +78,7 @@ packgo <script.py> [options]
 
 ## 工作原理
 
-- **启动器 `PackGo.exe`**：内嵌 `bootstrap/packgo_entry.py`。启动时检查部署目录、修正 `Scripts` 入口的解释器路径、补齐 `python*._pth`，加载 `core\.runtime\python3.dll`，以隔离模式通过 `Py_Main` 运行 `core\main.py`。
+- **启动器 `PackGo.exe`**：内嵌 `bootstrap/packgo_entry.py`。启动时检查部署目录、修正 `Scripts` 入口的解释器路径、补齐 `python*._pth`，按标记资源决定是否提权与检查单实例互斥体，加载 `core\.runtime\python3.dll`，以隔离模式通过 `Py_Main` 运行 `core\main.py`。
 - **打包器 `packgo_pack.exe`**：内嵌 `packer/packgo_pack.py`。从入口脚本起用 `ast` 静态解析 import，复制业务代码、第三方库和运行时，按需裁剪并写入 exe 图标。
 - **`packgo` 命令**：`src\packgo\cli.py`，把参数转发给 `packgo_pack.exe`。
 

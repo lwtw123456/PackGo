@@ -1,5 +1,5 @@
 // PackGo.cpp - Python 独立部署启动器。
-// 检查部署目录、修正 Scripts 入口、加载 python3.dll，以隔离模式运行内嵌 bootstrap 并拉起 core\main.py。
+// 检查部署目录、修正 Scripts 入口、按标记检查单实例、加载 python3.dll，以隔离模式运行内嵌 bootstrap 并拉起 core\main.py。
 
 #ifdef _MSC_VER
 #define _CRT_SECURE_NO_WARNINGS 1
@@ -147,6 +147,74 @@ std::wstring ModuleDir()
 bool RequireAdmin()
 {
     return ::FindResourceW(NULL, L"REQUIRE_ADMIN", L"PACKGO") != NULL;
+}
+
+bool SingleInstance()
+{
+    return ::FindResourceW(NULL, L"SINGLE_INSTANCE", L"PACKGO") != NULL;
+}
+
+std::wstring InstanceMutexName()
+{
+    std::wstring path = ModulePath();
+    for (size_t i = 0; i < path.size(); ++i)
+    {
+        path[i] = (wchar_t)::towlower(path[i]);
+    }
+    unsigned long long hash = 14695981039346656037ULL;
+    for (size_t i = 0; i < path.size(); ++i)
+    {
+        hash ^= (unsigned long long)(unsigned short)path[i];
+        hash *= 1099511628211ULL;
+    }
+    const wchar_t digits[] = L"0123456789ABCDEF";
+    std::wstring name = L"Local\\PackGo.SingleInstance.";
+    for (int shift = 60; shift >= 0; shift -= 4)
+    {
+        name.push_back(digits[(hash >> shift) & 0xF]);
+    }
+    return name;
+}
+
+bool InstanceRunning(const std::wstring &name)
+{
+    const HANDLE existing = ::OpenMutexW(SYNCHRONIZE, FALSE, name.c_str());
+    if (existing == nullptr)
+    {
+        return false;
+    }
+    ::CloseHandle(existing);
+    return true;
+}
+
+bool AcquireSingleInstance()
+{
+    if (!SingleInstance())
+    {
+        return true;
+    }
+    static HANDLE instance_mutex = NULL;
+    if (instance_mutex != NULL)
+    {
+        return true;
+    }
+    const std::wstring name = InstanceMutexName();
+    if (InstanceRunning(name))
+    {
+        return false;
+    }
+    instance_mutex = ::CreateMutexW(NULL, FALSE, name.c_str());
+    if (instance_mutex == NULL)
+    {
+        return true;
+    }
+    if (::GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        ::CloseHandle(instance_mutex);
+        instance_mutex = NULL;
+        return false;
+    }
+    return true;
 }
 
 bool IsElevated()
@@ -847,6 +915,10 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
     if (elevated >= 0)
     {
         return elevated;
+    }
+    if (!packgo::AcquireSingleInstance())
+    {
+        return 0;
     }
 
 #ifndef PACKGO_CONSOLE
