@@ -1,5 +1,7 @@
 # PackGo
 
+[![PackGo application matrix](https://github.com/lwtw123456/PackGo/actions/workflows/matrix.yml/badge.svg)](https://github.com/lwtw123456/PackGo/actions/workflows/matrix.yml)
+
 面向 Windows x64 的 Python 桌面程序打包器：从完整的 Python 安装中复制解释器、标准库与第三方依赖，生成一个带启动器的独立目录；目标机器无需安装 Python，运行生成的 exe 即可启动 `core\main.py`。
 
 ## 裁剪后的体积与打包速度
