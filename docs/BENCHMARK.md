@@ -1,0 +1,64 @@
+# Windows x64 打包速度基准
+
+测量的是本机 PackGo 生成独立目录的时间，不是启动时间、下载时间或 OCR 识别速度。原始结果见 [优化后 CSV](benchmark-optimized.csv) 与 [优化前 CSV](benchmark-results.csv)，脚本见 [benchmark_packaging.py](../tools/benchmark_packaging.py)。
+
+## 负载与验证
+
+| 项目 | 输入 | 每次打包后单独验证 |
+|---|---|---|
+| [Umi-OCR](https://github.com/hiroi-sora/Umi-OCR/tree/83173efc4f4453b41223ea96d63d44534bf0505c/UmiOCR-data) | `UmiOCR-data/main.py`，附带 `qt_res,i18n,about.json,py_src` | 检查主 QML、日志模块和元数据存在，并确认该进程显示 `Umi-OCR v2.1.5` 主窗口 |
+| [LabelImg 1.8.6](https://pypi.org/project/labelImg/1.8.6/) | `labelImg.labelImg:main` | 确认该进程显示标注主窗口 |
+| [img2pdf 0.6.1](https://pypi.org/project/img2pdf/0.6.1/) | `img2pdf:main` | 用生成的 exe 将 100×100 PNG 转成 PDF，检查退出码和 PDF 文件头 |
+| [HTTPie 3.2.4](https://pypi.org/project/httpie/3.2.4/) | `httpie.__main__:main` | 离线构建 GET 请求，检查退出码和请求行，不发网络请求 |
+
+后三者用薄入口调用发行包声明的入口函数。LabelImg 入口在所有配置中显式导入 `PyQt5.QtCore`、`QtGui` 和 `QtWidgets`，否则静态扫描看不到第三方包内部的 Qt 依赖，会回退为完整包。Umi-OCR 的动态路径会产生静态导入警告，因此显式复制整个 `py_src` 及资源目录。用的是上游应用源码，不是仓库内的 Rapid 发行压缩包，不包含外置 OCR 引擎与模型。两个 GUI 仅验证主窗口可见，间隔一秒再次确认后结束测试进程；没有执行识别、保存标注等完整操作。请在独立的交互式 Windows 会话中运行，先关闭已有的 Umi-OCR 和 LabelImg 实例。
+
+## 方法
+
+- 2026-12-28，Windows 11 专业版 10.0.26300，AMD Ryzen 5 5600（6 核 12 线程），16 GB 内存，Colorful CN600 1TB PRO NVMe。源文件和输出均在 C 盘。CPython 3.10.22 x64，Visual Studio 2022 Release x64。未清空系统文件缓存。
+- 每轮按表中顺序串行执行。第 0 轮预热，不计入统计；其后 5 轮每次使用新的临时目录。各项目先跑 `trim` 再跑 `full`，不复用产物。随后测适用的 `qt`、`strip` 和 `cli-no-tk`。每组均有独立预热。
+- 用 `time.perf_counter()` 计量从创建 `packgo_pack.exe` 进程前到该进程退出后的墙钟时间，含解释器启动、依赖分析、文件复制与生成启动器。排除下载、环境准备、编译 PackGo、生成薄入口、统计体积、运行验证和清理。打包和验证任何一步失败都会停止该次基准，不剔除慢样本。
+- 体积为应用首次启动前所有文件的字节数之和，1 MiB = 1,048,576 字节。README 报告正式轮中位数，减幅按原始字节数计算；不能据此推断冷缓存耗时或其他机器上的表现。
+
+| `--profiles` | 打包器参数 |
+|---|---|
+| `full` | 默认完整包 |
+| `trim` | `--strip --runtime-dlls`，Umi-OCR 另加 `--pyside2-minimal`，LabelImg 另加 `--pyqt5-minimal` |
+| `strip` | 仅 `--strip` |
+| `runtime` | 仅 `--runtime-dlls` |
+| `qt` | 仅对应 Qt 的 `--*-minimal`，跳过非 Qt 项目 |
+| `cli-no-tk` | 仅对 img2pdf 的命令行入口使用 `--strip --runtime-dlls=-tkinter`，检查不含 Tk 扩展及 Tcl 资源 |
+
+测速脚本检查 Qt 裁剪计划、运行时 DLL 闭包日志，以及 `--strip` 后是否仍有 `.dist-info` 文件。Umi-OCR 使用 Qt 5 动态加载的 ANGLE 渲染库；裁剪时保留这些 DLL，渲染警告弹窗不算主窗口。`--strip` 会移除发行元数据，不能从单项启动检查推断所有插件、版本查询等功能均正常。
+
+## 对照结果
+
+每格依次为 **MiB / 打包秒数中位数 / 文件数**。单项裁剪指 GUI 只开 `qt`，命令行只开 `strip`。
+
+| 项目 | 单项裁剪 | 组合裁剪 `trim` | 完整包 `full` |
+|---|---:|---:|---:|
+| Umi-OCR | 151.8 / 2.82 / 1556 | 139.1 / 4.83 / 1311 | 418.4 / 3.43 / 3301 |
+| LabelImg | 60.8 / 1.75 / 275 | 56.9 / 2.28 / 242 | 172.8 / 2.41 / 2787 |
+| img2pdf | 52.4 / 1.41 / 408 | 58.6 / 4.34 / 1666 | 52.7 / 1.53 / 459 |
+| HTTPie | 36.6 / 1.93 / 1509 | 32.8 / 3.59 / 1493 | 37.3 / 2.06 / 1745 |
+
+同机、同依赖、同 `trim` 参数对比上一轮，Umi-OCR 从 14.64 秒降至 4.83 秒，LabelImg 从 4.28 秒降至 2.28 秒，img2pdf 从 14.50 秒降至 4.34 秒，HTTPie 从 18.05 秒降至 3.59 秒。这是端到端时间，包含目录快照、导入缓存和 Windows 原生并行复制的综合收益，不代表单一阶段的加速倍数。额外逐文件对照了四个组合裁剪包，文件路径和内容相同（标准库 ZIP 比较解包内容）。
+
+img2pdf 的 `gui()` 函数内部导入 Tk。常规 `trim` 保留这个可选功能，因此包含 Tcl/Tk 资源。仅发布 CLI 时，额外的 `cli-no-tk` 测得 **48.5 MiB / 3.72 秒 / 392 文件**，不计入同参数加速对照。不要对实际需要 Tk 的项目使用此选项。
+
+## 复现（仓库根目录，PowerShell）
+
+需要 Git、uv、CMake 和 MSVC。依赖清单是本次测量使用的独立环境快照，不代表每个项目都需要其中的全部包。个别包可能需要本地编译。
+
+```powershell
+.\build.bat x64
+uv python install 3.10.22
+$py = uv python find 3.10.22
+$env:PYTHONUSERBASE = Join-Path $PWD 'build/bench/deps'
+uv pip install --python $py --target "$env:PYTHONUSERBASE/Python310/site-packages" -r docs/benchmark-requirements.txt
+git clone --no-checkout --filter=blob:none https://github.com/hiroi-sora/Umi-OCR.git build/bench/source
+git -C build/bench/source checkout 83173efc4f4453b41223ea96d63d44534bf0505c -- UmiOCR-data
+& $py tools/benchmark_packaging.py --runs 5 --profiles trim full qt strip cli-no-tk --out matrix-results/optimized/speed
+```
+
+已有对应源码可跳过 Git 步骤，用 `--umi` 指向包含上游 `main.py` 的 `UmiOCR-data` 目录。可传 `--projects HTTPie img2pdf` 测子集。报告目录包含逐轮 `timings.csv` 和打包日志，重复执行请另选 `--out`。CSV 中 `round_zero_is_warmup` 为轮次编号。脚本只清理自己创建的临时输出。依赖与源码留在 `build/bench`，不写入系统 Python。

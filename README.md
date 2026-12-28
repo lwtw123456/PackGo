@@ -1,8 +1,23 @@
 # PackGo
 
-**快**——本机实测约 **3 秒**完成一次打包。
-
 面向 Windows x64 的 Python 桌面程序打包器：从完整的 Python 安装中复制解释器、标准库与第三方依赖，生成一个带启动器的独立目录；目标机器无需安装 Python，运行生成的 exe 即可启动 `core\main.py`。
+
+## 裁剪后的体积与打包速度
+
+**Umi-OCR 仅开启 `--pyside2-minimal`：151.8 MiB，2.82 秒。** 叠加运行时裁剪与 `--strip` 可进一步减少体积，但需要更多时间分析依赖。下表列出本轮通过检查的最小配置，耗时为打包中位数。
+
+| 项目 | 裁剪参数 | 裁剪后 | 体积减幅 | 裁剪耗时 | 完整包 / 耗时 |
+|---|---|---:|---:|---:|---:|
+| [Umi-OCR 2.1.5](https://github.com/hiroi-sora/Umi-OCR/tree/83173efc4f4453b41223ea96d63d44534bf0505c/UmiOCR-data) | `--pyside2-minimal --strip --runtime-dlls` | **139.1 MiB** | 66.8% | 4.83 秒 | 418.4 MiB / 3.43 秒 |
+| [LabelImg 1.8.6](https://pypi.org/project/labelImg/1.8.6/)（Qt 图像标注） | `--pyqt5-minimal --strip --runtime-dlls` | **56.9 MiB** | 67.1% | 2.28 秒 | 172.8 MiB / 2.41 秒 |
+| [img2pdf 0.6.1](https://pypi.org/project/img2pdf/0.6.1/)（图片转 PDF） | `--strip --runtime-dlls=-tkinter`（仅 CLI） | **48.5 MiB** | 7.9% | 3.72 秒 | 52.7 MiB / 1.53 秒 |
+| [HTTPie 3.2.4](https://pypi.org/project/httpie/3.2.4/)（HTTP 命令行客户端） | `--strip --runtime-dlls` | **32.8 MiB** | 12.1% | 3.59 秒 | 37.3 MiB / 2.06 秒 |
+
+优先速度时，LabelImg 只开 `--pyqt5-minimal` 是 60.8 MiB、1.75 秒；img2pdf 只开 `--strip` 是 52.4 MiB、1.41 秒。
+
+2026-12-28，Windows 11、Ryzen 5 5600、16 GB 内存、NVMe SSD，CPython 3.10.22 x64，PackGo Release x64。每组预热 1 次，再串行测 5 次，报告中位数。
+
+[全部配置和复现步骤](docs/BENCHMARK.md) · [逐轮原始数据](docs/benchmark-optimized.csv) · [测速脚本](tools/benchmark_packaging.py)
 
 ## 安装
 
@@ -55,7 +70,7 @@ packgo <script.py> [options]
 
 | 参数 | 说明 |
 | --- | --- |
-| `--runtime-dlls [MODULES]` | 按 import 图裁剪 `.runtime` 中的扩展模块；可追加逗号分隔的模块名（如 `ssl,sqlite3`） |
+| `--runtime-dlls [MODULES]` | 按 import 图裁剪 `.runtime` 中的扩展模块；可追加逗号分隔的模块名（如 `ssl,sqlite3`）；使用 `--runtime-dlls=-tkinter` 显式排除第三方可选 Tk 依赖，入口直接导入 Tk 时拒绝排除 |
 | `--strip` | 删除 `.dist-info`、测试/开发目录、头文件、`.pdb`、`.lib`、`.exp` |
 | `--pyqt5-minimal` / `--pyside2-minimal` / `--pyside6-minimal` / `--pyqt6-minimal` | 只保留实际 import 到的 Qt 模块、DLL 和插件 |
 | `--nicegui-minimal` / `--opencv-minimal` / `--onnxruntime-minimal` / `--scipy-minimal` / `--pywin32-minimal` | 按 import 闭包删掉用不到的组件 |
@@ -98,11 +113,21 @@ PackGo\
 ├─ core\                       示例内容目录：main.py、app\hello.py
 ├─ packer\                     打包核心、C++ 外壳、图标写入、CMake 嵌入脚本
 ├─ src\packgo\                 Python 包与 CLI
-├─ tools\                      嵌入 bootstrap / 复制 Scripts 入口的脚本
+├─ tools\                      嵌入 bootstrap、基准与矩阵测试脚本
+├─ tests\                      unittest 单元测试
+├─ samples\                    矩阵测试样例（frameworks / gui_matrix / matrix_app）
+├─ docs\                       基准与测试矩阵文档及原始数据
+├─ .github\workflows\          Windows 矩阵 CI
 ├─ third_party\stb_image.h     图片解码（public domain）
 ├─ CMakeLists.txt / build.bat / pyproject.toml / setup.py / MANIFEST.in
 └─ LICENSE / README.md
 ```
+
+## 回归测试
+
+源码级单元测试：`python -m unittest discover -s tests -v`。
+
+在 Windows x64 完成 `build.bat x64` 后，运行 `python tools/run_packaged_matrix.py --apps core`，实际打包并运行 Python 3.8–3.15 的完整包和裁剪包。`python tools/install_frameworks.py` 按版本安装十个框架的测试依赖，`python tools/run_packaged_matrix.py --apps frameworks` 运行对应的独立 exe。Qt 依赖、单实例与多进程回归、报告格式和 CI 见[测试矩阵](docs/TEST_MATRIX.md)。
 
 ## 许可
 

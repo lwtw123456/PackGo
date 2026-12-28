@@ -25,6 +25,8 @@ venv/
 !/core/Scripts/README.md
 
 # Local packaging results
+/matrix-results*/
+/matrix-report.json
 /*.zip
 /*.log
 *.tmp

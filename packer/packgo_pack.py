@@ -3,6 +3,8 @@
 import argparse
 import ast
 import csv
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import json
 import os
@@ -844,9 +846,21 @@ def is_pyside6_dist(dist):
 def pyside6_stub_imports(path):
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            tree = ast.parse(handle.read(), filename=path)
-    except (OSError, SyntaxError):
+            source = handle.read()
+    except OSError:
         return None
+    try:
+        tree = ast.parse(source, filename=path)
+    except SyntaxError:
+        # PySide6 6.6.3.1 QtGui.pyi has invalid indentation inside QColorConstants.
+        # Only the imports before the first top-level declaration are used below.
+        declaration = re.search(r"^(?:class|(?:async )?def)\s+\w+", source, re.M)
+        if not declaration:
+            return None
+        try:
+            tree = ast.parse(source[:declaration.start()], filename=path)
+        except SyntaxError:
+            return None
     deps = set()
     for node in tree.body:
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1411,6 +1425,10 @@ def build_pyside2_plan(env, used_modules):
                 dll_queue.append(name)
 
     if qml:
+        # Qt 5 loads ANGLE dynamically for OpenGL ES; it is absent from PE imports.
+        for dll in ('libegl.dll', 'libglesv2.dll', 'd3dcompiler_47.dll'):
+            if dll in root_dlls:
+                dll_queue.append(root_dlls[dll])
         for rel_root in sorted(qml_bare):
             base = os.path.join(qml_dir, *rel_root.split("/"))
             if not os.path.isdir(base):
@@ -1556,6 +1574,20 @@ def build_nicegui_plan(env):
     if dist is None:
         return {"full": True, "reason": "NiceGUI distribution not found"}
     used = scan_nicegui_elements(env.script_dir)
+    # Some NiceGUI releases import these elements eagerly at module scope.
+    # Lazy imports under TYPE_CHECKING must not defeat the minimal profile.
+    ui_path = os.path.join(dist.site_root, "nicegui", "ui.py")
+    if os.path.isfile(ui_path):
+        try:
+            tree = ast.parse(read_text(ui_path), filename=ui_path)
+        except (OSError, SyntaxError):
+            used.update(NICEGUI_OPTIONAL_ELEMENTS)
+        else:
+            for node in tree.body:
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    parts = node.module.split(".")
+                    if parts[0] == "elements" and len(parts) > 1 and parts[1] in NICEGUI_OPTIONAL_ELEMENTS:
+                        used.add(parts[1])
     log("  + nicegui-minimal: optional elements %s" % (
         ", ".join(sorted(used)) or "(none)"))
     return {"full": False, "used": used}
@@ -1563,6 +1595,9 @@ def build_nicegui_plan(env):
 
 def nicegui_allows(rel, plan):
     rel = rel.replace("\\", "/")
+    # NiceGUI ships its multiprocessing worker beside the main package.
+    if rel == "_nicegui_worker.py" or rel.startswith("_nicegui_worker/"):
+        return True
     if rel.startswith("nicegui-") and ".dist-info/" in rel:
         return True
     if not rel.startswith("nicegui/"):
@@ -1867,9 +1902,47 @@ def norm_dist(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+if os.name == 'nt':
+    import ctypes
+    _copy_native = ctypes.WinDLL('kernel32', use_last_error=True).CopyFileW
+    _copy_native.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int)
+    _copy_native.restype = ctypes.c_int
+
+
+def _copy_one(src, dst):
+    # WinDLL releases the GIL. Only use CopyFileW for fresh targets; preserve
+    # shutil's same-file and overwrite semantics on collisions or unsupported FS.
+    if os.name == 'nt' and _copy_native(src, dst, True):
+        return
+    shutil.copy2(src, dst)
+
+
 def copy_file(src, dst):
     ensure_dir(os.path.dirname(dst))
-    shutil.copy2(src, dst)
+    _copy_one(src, dst)
+
+
+def copy_batch(pairs):
+    # Bound outstanding work and finish each phase before other writers (assets,
+    # entry script, icon patching) can override its files. Last destination wins.
+    directories = set()
+    pending = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for src, dst in pairs:
+            parent = os.path.dirname(dst)
+            if parent not in directories:
+                ensure_dir(parent)
+                directories.add(parent)
+            key = os.path.normcase(os.path.normpath(dst))
+            if key in pending:
+                pending.pop(key).result()
+            pending[key] = pool.submit(_copy_one, src, dst)
+            if len(pending) >= 128:
+                for job in pending.values():
+                    job.result()
+                pending.clear()
+        for job in pending.values():
+            job.result()
 
 
 def iter_py(directory):
@@ -2091,6 +2164,9 @@ def index_dists(site_dirs):
 
 class Environment(object):
     def __init__(self, script_path, site_dirs, launcher):
+        self._directories = {}
+        self._resolved = {}
+        self._imports = {}
         self.script = os.path.abspath(script_path)
         self.script_dir = os.path.dirname(self.script)
         self.site_dirs = site_dirs
@@ -2126,24 +2202,50 @@ class Environment(object):
                 if stem and stem != "__init__":
                     self.nested_modules.setdefault(stem, (dist, rel))
 
+    def _directory(self, path):
+        # Snapshot each source directory once per invocation, including misses.
+        if path not in self._directories:
+            files, dirs = {}, {}
+            try:
+                with os.scandir(path) as entries:
+                    for entry in entries:
+                        key = os.path.normcase(entry.name)
+                        if entry.is_dir():
+                            dirs[key] = entry.path
+                        elif entry.is_file():
+                            files[key] = entry.path
+            except (FileNotFoundError, NotADirectoryError, PermissionError):
+                pass
+            self._directories[path] = files, dirs
+        return self._directories[path]
+
     def probe(self, root, parts):
-        base = os.path.join(root, *parts)
-        for candidate in (base + ".py", base + ".pyw",
-                          os.path.join(base, "__init__.py")):
-            if os.path.isfile(candidate):
-                return candidate
-        if os.path.isfile(base + ".pyd"):
-            return base + ".pyd"
-        tagged = sorted(glob.glob(base + ".*.pyd"))
+        files, dirs = self._directory(root)
+        for part in parts[:-1]:
+            parent = dirs.get(os.path.normcase(part))
+            if parent is None:
+                return None
+            files, dirs = self._directory(parent)
+        stem = os.path.normcase(parts[-1])
+        for ext in ('.py', '.pyw'):
+            if stem + ext in files:
+                return files[stem + ext]
+        package = self._directory(dirs[stem])[0] if stem in dirs else {}
+        if '__init__.py' in package:
+            return package['__init__.py']
+        if stem + '.pyd' in files:
+            return files[stem + '.pyd']
+        tagged = [v for k, v in files.items() if k.endswith('.pyd') and k.startswith(stem + '.')]
         if tagged:
-            return tagged[0]
-        if os.path.isdir(base):
-            hits = sorted(glob.glob(os.path.join(base, "*.pyd")))
-            if hits:
-                return hits[0]
-        return None
+            return min(tagged)
+        return min((v for k, v in package.items() if k.endswith('.pyd')), default=None)
 
     def resolve(self, dotted):
+        if dotted not in self._resolved:
+            self._resolved[dotted] = self._resolve(dotted)
+        return self._resolved[dotted]
+
+    def _resolve(self, dotted):
         parts = [p for p in dotted.split(".") if p]
         if not parts:
             return ("missing", None, None)
@@ -2209,6 +2311,13 @@ def module_package(module_name, is_package):
 
 
 def scan_imports(env, path, module_name, is_package, top_level_only=False):
+    key = (path, module_name, is_package, top_level_only)
+    if key not in env._imports:
+        env._imports[key] = _scan_imports(env, path, module_name, is_package, top_level_only)
+    return env._imports[key]
+
+
+def _scan_imports(env, path, module_name, is_package, top_level_only):
     names = set()
     try:
         with open(path, "rb") as handle:
@@ -2220,7 +2329,7 @@ def scan_imports(env, path, module_name, is_package, top_level_only=False):
     except SyntaxError:
         log("  ! cannot parse %s, skipped" % path)
         return names
-    nodes = tree.body if top_level_only else list(ast.walk(tree))
+    nodes = tree.body if top_level_only else ast.walk(tree)
     for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -2259,6 +2368,10 @@ def scan_imports(env, path, module_name, is_package, top_level_only=False):
 
 
 def copy_tree(src, dst, skip_top=None, skip_any=None, skip_file=None):
+    copy_batch(_tree_files(src, dst, skip_top, skip_any, skip_file))
+
+
+def _tree_files(src, dst, skip_top, skip_any, skip_file):
     skip_top = skip_top or set()
     skip_any = skip_any or {"__pycache__"}
     if not os.path.isdir(src):
@@ -2273,7 +2386,7 @@ def copy_tree(src, dst, skip_top=None, skip_any=None, skip_file=None):
                 continue
             if skip_file and skip_file(name):
                 continue
-            copy_file(os.path.join(root, name), os.path.join(dst, rel, name))
+            yield os.path.join(root, name), os.path.join(dst, rel, name)
 
 
 def build_stdlib_zip(env, runtime_dir):
@@ -2352,13 +2465,19 @@ def probe_extension_modules(names, roots):
 def discover_runtime_roots(env, main_script, extra_spec=""):
     roots = set()
     errors = []
-    queue = []
+    queue = deque()
     seen_modules = set()
     seen_files = set()
     module_name = os.path.splitext(os.path.basename(main_script))[0]
 
+    # Optional GUI functions in otherwise CLI-only dependencies can pull in all
+    # of Tcl/Tk. Keep conservative discovery unless the caller opts out.
+    exclude_tk = False
     extras = set()
     for item in split_runtime_spec(extra_spec):
+        if item == '-tkinter':
+            exclude_tk = True
+            continue
         if item.lower().endswith((".pyd", ".dll")):
             raw = os.path.normpath(item)
             found = None
@@ -2393,10 +2512,14 @@ def discover_runtime_roots(env, main_script, extra_spec=""):
     ))
 
     while queue:
-        dotted = queue.pop(0)
+        dotted = queue.popleft()
         if not dotted or dotted in seen_modules:
             continue
         seen_modules.add(dotted)
+        if exclude_tk and dotted.split('.')[0] in ('tkinter', '_tkinter'):
+            if dotted in extras:
+                errors.append('conflicting runtime options: -tkinter and ' + dotted)
+            continue
         if dotted == "asyncio" or dotted.startswith("asyncio."):
             queue.extend(("_overlapped", "_asyncio"))
         if dotted == "multiprocessing" or dotted.startswith("multiprocessing."):
@@ -2522,8 +2645,8 @@ def copy_runtime(env, runtime_dir, need_tk, runtime_plan=None):
         copy_tree(os.path.join(env.prefix, "DLLs"), os.path.join(runtime_dir, "DLLs"))
     else:
         log("  + runtime DLL closure (%d files)" % len(runtime_plan["files"]))
-        for path, rel in sorted(runtime_plan["files"].items()):
-            copy_file(path, os.path.join(runtime_dir, *rel.split("/")))
+        copy_batch((path, os.path.join(runtime_dir, *rel.split('/')))
+                   for path, rel in sorted(runtime_plan['files'].items()))
     stdlib_zip = build_stdlib_zip(env, runtime_dir)
     tcl = os.path.join(env.prefix, "tcl")
     need_tcl = need_tk or bool(runtime_plan and runtime_plan.get("tcl"))
@@ -2667,6 +2790,7 @@ def copy_dist(env, data_dir, dist, strip=False, pyqt5_plan=None,
     minimal_pywin32 = bool(pywin32_plan and not pywin32_plan.get("full")
                            and is_pywin32_dist(dist))
     if dist.files:
+        batch = []
         for entry in dist.files:
             rel = posixpath.normpath(entry.replace("\\", "/"))
             if minimal5:
@@ -2723,18 +2847,18 @@ def copy_dist(env, data_dir, dist, strip=False, pyqt5_plan=None,
             if rel.startswith("__pycache__") or "/__pycache__/" in rel:
                 continue
             source = os.path.join(dist.site_root, *rel.split("/"))
-            if not os.path.isfile(source):
-                continue
             if rel.startswith("../Scripts/") or rel.startswith("Scripts/"):
                 if not scripts:
                     continue
                 dest = os.path.join(scripts_out, posixpath.basename(rel))
-                copy_file(source, dest)
             elif rel.startswith(".."):
                 continue
             else:
                 dest = os.path.join(site_out, *rel.split("/"))
-                copy_file(source, dest)
+            parent, filename = os.path.split(source)
+            if os.path.normcase(filename) in env._directory(parent)[0]:
+                batch.append((source, dest))
+        copy_batch(batch)
     else:
         if strip:
             skip_dirs = STRIP_TEST_DIRS | STRIP_DEV_DIRS | {"__pycache__"}
@@ -3173,6 +3297,9 @@ def main(argv=None):
     runtime_plan = None
     if args.runtime_dlls is not None:
         extra = args.runtime_dlls or ""
+        if '-tkinter' in split_runtime_spec(extra) and (need_tk or any(
+                os.path.basename(item).lower() == '_tkinter.pyd' for item in split_runtime_spec(extra))):
+            return discard_output(out_dir, 2, 'cannot exclude explicitly requested tkinter')
         roots, runtime_errors = discover_runtime_roots(env, script, extra)
         if runtime_errors:
             for item in runtime_errors:
@@ -3257,15 +3384,16 @@ def main(argv=None):
     for warning in warnings:
         log("  ! " + warning)
 
-    count = 0
-    total = 0
-    for root, dirs, files in os.walk(out_dir):
-        for item in files:
-            count += 1
-            try:
-                total += os.path.getsize(os.path.join(root, item))
-            except OSError:
-                pass
+    count = total = 0
+    folders = [out_dir]
+    while folders:
+        with os.scandir(folders.pop()) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    folders.append(entry.path)
+                else:
+                    count += 1
+                    total += entry.stat().st_size
     log("done: %s (%d files, %.1f MB)" % (out_dir, count, total / 1048576.0))
     return 0
 

@@ -1,0 +1,91 @@
+﻿project,profile,round_zero_is_warmup,seconds,files,bytes,verification,flags
+Umi-OCR,trim,0,6.0452,1311,145848675,visible: ['Umi-OCR v2.1.5'],--strip --pyside2-minimal --runtime-dlls
+Umi-OCR,full,0,4.4805,3301,438731700,visible: ['Umi-OCR v2.1.5'],
+Umi-OCR,qt,0,3.0894,1556,159183775,visible: ['Umi-OCR v2.1.5'],--pyside2-minimal
+Umi-OCR,strip,0,3.309,2592,425247716,visible: ['Umi-OCR v2.1.5'],--strip
+LabelImg,trim,0,2.2625,242,59654320,visible: ['labelImg'],--strip --pyqt5-minimal --runtime-dlls
+LabelImg,full,0,2.4443,2787,181216251,visible: ['labelImg'],
+LabelImg,qt,0,1.7797,275,63728841,visible: ['labelImg'],--pyqt5-minimal
+LabelImg,strip,0,2.4184,2748,180819362,visible: ['labelImg'],--strip
+img2pdf,trim,0,4.3683,1666,61422042,PNG to PDF,--strip --runtime-dlls
+img2pdf,full,0,1.4189,459,55216444,PNG to PDF,
+img2pdf,strip,0,1.3588,408,54907228,PNG to PDF,--strip
+img2pdf,cli-no-tk,0,3.7424,392,50878124,PNG to PDF,--strip --runtime-dlls=-tkinter
+HTTPie,trim,0,3.9497,1493,34397927,offline GET,--strip --runtime-dlls
+HTTPie,full,0,2.0649,1745,39142123,offline GET,
+HTTPie,strip,0,1.9305,1509,38427031,offline GET,--strip
+Umi-OCR,trim,1,4.8301,1311,145848675,visible: ['Umi-OCR v2.1.5'],--strip --pyside2-minimal --runtime-dlls
+Umi-OCR,full,1,3.605,3301,438731700,visible: ['Umi-OCR v2.1.5'],
+Umi-OCR,qt,1,2.8227,1556,159183775,visible: ['Umi-OCR v2.1.5'],--pyside2-minimal
+Umi-OCR,strip,1,2.9201,2592,425247716,visible: ['Umi-OCR v2.1.5'],--strip
+LabelImg,trim,1,2.2793,242,59654320,visible: ['labelImg'],--strip --pyqt5-minimal --runtime-dlls
+LabelImg,full,1,2.407,2787,181216251,visible: ['labelImg'],
+LabelImg,qt,1,1.8174,275,63728841,visible: ['labelImg'],--pyqt5-minimal
+LabelImg,strip,1,2.406,2748,180819362,visible: ['labelImg'],--strip
+img2pdf,trim,1,4.5908,1666,61422042,PNG to PDF,--strip --runtime-dlls
+img2pdf,full,1,1.5265,459,55216444,PNG to PDF,
+img2pdf,strip,1,1.3456,408,54907228,PNG to PDF,--strip
+img2pdf,cli-no-tk,1,3.6782,392,50878124,PNG to PDF,--strip --runtime-dlls=-tkinter
+HTTPie,trim,1,3.5534,1493,34397927,offline GET,--strip --runtime-dlls
+HTTPie,full,1,2.0576,1745,39142123,offline GET,
+HTTPie,strip,1,1.9426,1509,38427031,offline GET,--strip
+Umi-OCR,trim,2,4.8104,1311,145848675,visible: ['Umi-OCR v2.1.5'],--strip --pyside2-minimal --runtime-dlls
+Umi-OCR,full,2,3.3695,3301,438731700,visible: ['Umi-OCR v2.1.5'],
+Umi-OCR,qt,2,3.006,1556,159183775,visible: ['Umi-OCR v2.1.5'],--pyside2-minimal
+Umi-OCR,strip,2,2.9278,2592,425247716,visible: ['Umi-OCR v2.1.5'],--strip
+LabelImg,trim,2,2.3891,242,59654320,visible: ['labelImg'],--strip --pyqt5-minimal --runtime-dlls
+LabelImg,full,2,2.3638,2787,181216251,visible: ['labelImg'],
+LabelImg,qt,2,1.7529,275,63728841,visible: ['labelImg'],--pyqt5-minimal
+LabelImg,strip,2,2.4103,2748,180819362,visible: ['labelImg'],--strip
+img2pdf,trim,2,4.2184,1666,61422042,PNG to PDF,--strip --runtime-dlls
+img2pdf,full,2,1.5876,459,55216444,PNG to PDF,
+img2pdf,strip,2,1.3431,408,54907228,PNG to PDF,--strip
+img2pdf,cli-no-tk,2,3.7241,392,50878124,PNG to PDF,--strip --runtime-dlls=-tkinter
+HTTPie,trim,2,3.6333,1493,34397927,offline GET,--strip --runtime-dlls
+HTTPie,full,2,2.018,1745,39142123,offline GET,
+HTTPie,strip,2,1.9137,1509,38427031,offline GET,--strip
+Umi-OCR,trim,3,4.7915,1311,145848675,visible: ['Umi-OCR v2.1.5'],--strip --pyside2-minimal --runtime-dlls
+Umi-OCR,full,3,3.2704,3301,438731700,visible: ['Umi-OCR v2.1.5'],
+Umi-OCR,qt,3,2.9591,1556,159183775,visible: ['Umi-OCR v2.1.5'],--pyside2-minimal
+Umi-OCR,strip,3,2.9044,2592,425247716,visible: ['Umi-OCR v2.1.5'],--strip
+LabelImg,trim,3,2.2119,242,59654320,visible: ['labelImg'],--strip --pyqt5-minimal --runtime-dlls
+LabelImg,full,3,2.4027,2787,181216251,visible: ['labelImg'],
+LabelImg,qt,3,1.8147,275,63728841,visible: ['labelImg'],--pyqt5-minimal
+LabelImg,strip,3,2.3929,2748,180819362,visible: ['labelImg'],--strip
+img2pdf,trim,3,4.3335,1666,61422042,PNG to PDF,--strip --runtime-dlls
+img2pdf,full,3,1.4537,459,55216444,PNG to PDF,
+img2pdf,strip,3,1.4854,408,54907228,PNG to PDF,--strip
+img2pdf,cli-no-tk,3,3.7912,392,50878124,PNG to PDF,--strip --runtime-dlls=-tkinter
+HTTPie,trim,3,3.5896,1493,34397927,offline GET,--strip --runtime-dlls
+HTTPie,full,3,2.0439,1745,39142123,offline GET,
+HTTPie,strip,3,1.8967,1509,38427031,offline GET,--strip
+Umi-OCR,trim,4,5.0274,1311,145848675,visible: ['Umi-OCR v2.1.5'],--strip --pyside2-minimal --runtime-dlls
+Umi-OCR,full,4,3.4466,3301,438731700,visible: ['Umi-OCR v2.1.5'],
+Umi-OCR,qt,4,2.8094,1556,159183775,visible: ['Umi-OCR v2.1.5'],--pyside2-minimal
+Umi-OCR,strip,4,2.8605,2592,425247716,visible: ['Umi-OCR v2.1.5'],--strip
+LabelImg,trim,4,2.1128,242,59654320,visible: ['labelImg'],--strip --pyqt5-minimal --runtime-dlls
+LabelImg,full,4,2.4719,2787,181216251,visible: ['labelImg'],
+LabelImg,qt,4,1.6853,275,63728841,visible: ['labelImg'],--pyqt5-minimal
+LabelImg,strip,4,2.4946,2748,180819362,visible: ['labelImg'],--strip
+img2pdf,trim,4,4.3425,1666,61422042,PNG to PDF,--strip --runtime-dlls
+img2pdf,full,4,1.4681,459,55216444,PNG to PDF,
+img2pdf,strip,4,1.4126,408,54907228,PNG to PDF,--strip
+img2pdf,cli-no-tk,4,3.5676,392,50878124,PNG to PDF,--strip --runtime-dlls=-tkinter
+HTTPie,trim,4,3.5823,1493,34397927,offline GET,--strip --runtime-dlls
+HTTPie,full,4,2.0614,1745,39142123,offline GET,
+HTTPie,strip,4,1.9313,1509,38427031,offline GET,--strip
+Umi-OCR,trim,5,4.8316,1311,145848675,visible: ['Umi-OCR v2.1.5'],--strip --pyside2-minimal --runtime-dlls
+Umi-OCR,full,5,3.4319,3301,438731700,visible: ['Umi-OCR v2.1.5'],
+Umi-OCR,qt,5,2.7621,1556,159183775,visible: ['Umi-OCR v2.1.5'],--pyside2-minimal
+Umi-OCR,strip,5,2.8878,2592,425247716,visible: ['Umi-OCR v2.1.5'],--strip
+LabelImg,trim,5,2.3656,242,59654320,visible: ['labelImg'],--strip --pyqt5-minimal --runtime-dlls
+LabelImg,full,5,2.4154,2787,181216251,visible: ['labelImg'],
+LabelImg,qt,5,1.6517,275,63728841,visible: ['labelImg'],--pyqt5-minimal
+LabelImg,strip,5,2.3553,2748,180819362,visible: ['labelImg'],--strip
+img2pdf,trim,5,4.6156,1666,61422042,PNG to PDF,--strip --runtime-dlls
+img2pdf,full,5,1.525,459,55216444,PNG to PDF,
+img2pdf,strip,5,1.4307,408,54907228,PNG to PDF,--strip
+img2pdf,cli-no-tk,5,3.9692,392,50878124,PNG to PDF,--strip --runtime-dlls=-tkinter
+HTTPie,trim,5,4.0466,1493,34397927,offline GET,--strip --runtime-dlls
+HTTPie,full,5,2.4412,1745,39142123,offline GET,
+HTTPie,strip,5,2.2583,1509,38427031,offline GET,--strip

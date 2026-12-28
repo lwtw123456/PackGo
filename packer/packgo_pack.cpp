@@ -430,6 +430,7 @@ void print_usage() {
     printf("  --runtime-dlls [MODULES]\n");
     printf("                         trim .runtime to imported extension modules;\n");
     printf("                         optional extra module names (ssl,sqlite3)\n");
+    printf("                         --runtime-dlls=-tkinter skips optional Tk for CLI apps\n");
     printf("  --assets PATH[,PATH...]\n");
     printf("                         copy files/dirs/globs relative to the script\n");
     printf("                         directory into core; repeatable\n");

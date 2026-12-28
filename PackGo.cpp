@@ -7,6 +7,8 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
+#include <cwchar>
 #include <stdio.h>
 #include <string>
 #include <vector>
@@ -176,15 +178,100 @@ std::wstring InstanceMutexName()
     return name;
 }
 
-bool InstanceRunning(const std::wstring &name)
+// Match only the two Windows forms emitted by multiprocessing.spawn. The
+// bootstrap executes the -c argument, so a marker or prefix alone is not enough.
+bool SpawnArguments(int argc, LPWSTR *argv, DWORD &pid, ULONG_PTR &pipe)
 {
-    const HANDLE existing = ::OpenMutexW(SYNCHRONIZE, FALSE, name.c_str());
-    if (existing == nullptr)
+    const wchar_t *marker = L"--multiprocessing-fork";
+    std::wstring args;
+    if (argc == 4 && wcscmp(argv[1], marker) == 0)
     {
-        return false;
+        args = std::wstring(argv[2]) + L", " + argv[3];
     }
-    ::CloseHandle(existing);
-    return true;
+    else
+    {
+        if (argc < 4 || wcscmp(argv[argc - 1], marker) || wcscmp(argv[argc - 3], L"-c"))
+            return false;
+        for (int i = 1; i < argc - 3; ++i)
+        {
+            const std::wstring flag = argv[i];
+            if (flag == L"-X")
+            {
+                if (++i >= argc - 3 || !*argv[i] || *argv[i] == L'-')
+                    return false;
+            }
+            else if (flag.compare(0, 2, L"-W") != 0 &&
+                     (flag.size() < 2 || flag[0] != L'-' ||
+                      flag.find_first_not_of(L"OdBSvbqIEsP", 1) != std::wstring::npos))
+                return false;
+        }
+        const std::wstring code = argv[argc - 2];
+        const std::wstring prefix = L"from multiprocessing.spawn import spawn_main; spawn_main(";
+        if (code.compare(0, prefix.size(), prefix) != 0 || code.back() != L')')
+            return false;
+        args = code.substr(prefix.size(), code.size() - prefix.size() - 1);
+    }
+    // Reconstruct the canonical decimal representation to reject overflow,
+    // signs, duplicate fields, trailing statements and malformed frozen tokens.
+    const std::wstring first = L"parent_pid=", second = L", pipe_handle=";
+    const auto split = args.find(second);
+    if (args.compare(0, first.size(), first) || split == std::wstring::npos)
+        return false;
+    pid = static_cast<DWORD>(std::wcstoull(args.c_str() + first.size(), nullptr, 10));
+    pipe = static_cast<ULONG_PTR>(std::wcstoull(args.c_str() + split + second.size(), nullptr, 10));
+    return pid && pipe && args == first + std::to_wstring(pid) + second + std::to_wstring(pipe);
+}
+
+bool IsSpawnChild()
+{
+    int argc = 0;
+    LPWSTR *argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
+    if (!argv)
+        return false;
+    DWORD pid = 0;
+    ULONG_PTR pipe = 0;
+    const bool parsed = SpawnArguments(argc, argv, pid, pipe);
+    ::LocalFree(argv);
+    if (!parsed)
+        return false;
+
+    // Check the inherited value before Init overwrites PACKGO. A normal
+    // subprocess inherits this too, so also verify the real parent and pipe.
+    const std::wstring exe = ModulePath();
+    std::vector<wchar_t> path(exe.size() + 1);
+    if (exe.empty() || ::GetEnvironmentVariableW(L"PACKGO", path.data(), (DWORD)path.size()) != exe.size() ||
+        _wcsicmp(path.data(), exe.c_str()) != 0)
+        return false;
+    HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return false;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    BOOL found = ::Process32FirstW(snapshot, &entry);
+    while (found && entry.th32ProcessID != ::GetCurrentProcessId())
+        found = ::Process32NextW(snapshot, &entry);
+    ::CloseHandle(snapshot);
+    if (!found || entry.th32ParentProcessID != pid)
+        return false;
+
+    HANDLE parent = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE, FALSE, pid);
+    if (!parent)
+        return false;
+    DWORD size = (DWORD)path.size();
+    HANDLE reader = nullptr;
+    const bool ok = ::QueryFullProcessImageNameW(parent, 0, path.data(), &size) &&
+                    _wcsicmp(path.data(), exe.c_str()) == 0 &&
+                    ::DuplicateHandle(parent, reinterpret_cast<HANDLE>(pipe), ::GetCurrentProcess(),
+                                      &reader, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    ::CloseHandle(parent);
+    if (!ok)
+        return false;
+    // Do not consume preparation data or close multiprocessing's original handle.
+    DWORD available = 0;
+    const bool readable = ::GetFileType(reader) == FILE_TYPE_PIPE &&
+                          ::PeekNamedPipe(reader, nullptr, 0, nullptr, &available, nullptr);
+    ::CloseHandle(reader);
+    return readable;
 }
 
 bool AcquireSingleInstance()
@@ -199,20 +286,16 @@ bool AcquireSingleInstance()
         return true;
     }
     const std::wstring name = InstanceMutexName();
-    if (InstanceRunning(name))
-    {
-        return false;
-    }
     instance_mutex = ::CreateMutexW(NULL, FALSE, name.c_str());
     if (instance_mutex == NULL)
     {
-        return true;
+        return false;
     }
     if (::GetLastError() == ERROR_ALREADY_EXISTS)
     {
         ::CloseHandle(instance_mutex);
         instance_mutex = NULL;
-        return false;
+        return IsSpawnChild();
     }
     return true;
 }

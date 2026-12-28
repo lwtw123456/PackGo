@@ -1,0 +1,73 @@
+﻿project,profile,round_zero_is_warmup,seconds,files,bytes,verification,flags
+Umi-OCR,trim,0,14.365,1311,145848675,visible: ['Umi-OCR v2.1.5'],--strip --pyside2-minimal --runtime-dlls
+Umi-OCR,full,0,15.0726,3301,438731700,visible: ['Umi-OCR v2.1.5'],
+LabelImg,trim,0,4.4472,242,59654320,visible: ['labelImg'],--strip --pyqt5-minimal --runtime-dlls
+LabelImg,full,0,9.2892,2787,181216251,visible: ['labelImg'],
+img2pdf,trim,0,15.3497,1666,61422042,PNG to PDF,--strip --runtime-dlls
+img2pdf,full,0,3.8383,459,55216444,PNG to PDF,
+HTTPie,trim,0,18.0659,1493,34397927,offline GET,--strip --runtime-dlls
+HTTPie,full,0,8.3547,1745,39142123,offline GET,
+Umi-OCR,trim,1,14.7313,1311,145848675,visible: ['Umi-OCR v2.1.5'],--strip --pyside2-minimal --runtime-dlls
+Umi-OCR,full,1,15.2263,3301,438731700,visible: ['Umi-OCR v2.1.5'],
+LabelImg,trim,1,4.2756,242,59654320,visible: ['labelImg'],--strip --pyqt5-minimal --runtime-dlls
+LabelImg,full,1,9.4443,2787,181216251,visible: ['labelImg'],
+img2pdf,trim,1,15.251,1666,61422042,PNG to PDF,--strip --runtime-dlls
+img2pdf,full,1,3.8334,459,55216444,PNG to PDF,
+HTTPie,trim,1,18.1352,1493,34397927,offline GET,--strip --runtime-dlls
+HTTPie,full,1,8.1977,1745,39142123,offline GET,
+Umi-OCR,trim,2,14.721,1311,145848675,visible: ['Umi-OCR v2.1.5'],--strip --pyside2-minimal --runtime-dlls
+Umi-OCR,full,2,15.1332,3301,438731700,visible: ['Umi-OCR v2.1.5'],
+LabelImg,trim,2,4.1592,242,59654320,visible: ['labelImg'],--strip --pyqt5-minimal --runtime-dlls
+LabelImg,full,2,9.1648,2787,181216251,visible: ['labelImg'],
+img2pdf,trim,2,14.6374,1666,61422042,PNG to PDF,--strip --runtime-dlls
+img2pdf,full,2,3.8312,459,55216444,PNG to PDF,
+HTTPie,trim,2,18.1939,1493,34397927,offline GET,--strip --runtime-dlls
+HTTPie,full,2,8.1941,1745,39142123,offline GET,
+Umi-OCR,trim,3,14.64,1311,145848675,visible: ['Umi-OCR v2.1.5'],--strip --pyside2-minimal --runtime-dlls
+Umi-OCR,full,3,15.3118,3301,438731700,visible: ['Umi-OCR v2.1.5'],
+LabelImg,trim,3,4.3015,242,59654320,visible: ['labelImg'],--strip --pyqt5-minimal --runtime-dlls
+LabelImg,full,3,9.3706,2787,181216251,visible: ['labelImg'],
+img2pdf,trim,3,14.4972,1666,61422042,PNG to PDF,--strip --runtime-dlls
+img2pdf,full,3,3.7395,459,55216444,PNG to PDF,
+HTTPie,trim,3,18.0371,1493,34397927,offline GET,--strip --runtime-dlls
+HTTPie,full,3,8.2394,1745,39142123,offline GET,
+Umi-OCR,trim,4,14.4927,1311,145848675,visible: ['Umi-OCR v2.1.5'],--strip --pyside2-minimal --runtime-dlls
+Umi-OCR,full,4,15.2514,3301,438731700,visible: ['Umi-OCR v2.1.5'],
+LabelImg,trim,4,4.2882,242,59654320,visible: ['labelImg'],--strip --pyqt5-minimal --runtime-dlls
+LabelImg,full,4,9.609,2787,181216251,visible: ['labelImg'],
+img2pdf,trim,4,14.3729,1666,61422042,PNG to PDF,--strip --runtime-dlls
+img2pdf,full,4,3.9399,459,55216444,PNG to PDF,
+HTTPie,trim,4,18.0508,1493,34397927,offline GET,--strip --runtime-dlls
+HTTPie,full,4,8.7478,1745,39142123,offline GET,
+Umi-OCR,trim,5,14.2695,1311,145848675,visible: ['Umi-OCR v2.1.5'],--strip --pyside2-minimal --runtime-dlls
+Umi-OCR,full,5,15.1436,3301,438731700,visible: ['Umi-OCR v2.1.5'],
+LabelImg,trim,5,4.0615,242,59654320,visible: ['labelImg'],--strip --pyqt5-minimal --runtime-dlls
+LabelImg,full,5,9.595,2787,181216251,visible: ['labelImg'],
+img2pdf,trim,5,14.3963,1666,61422042,PNG to PDF,--strip --runtime-dlls
+img2pdf,full,5,4.0187,459,55216444,PNG to PDF,
+HTTPie,trim,5,17.4879,1493,34397927,offline GET,--strip --runtime-dlls
+HTTPie,full,5,9.0478,1745,39142123,offline GET,
+img2pdf,strip,0,3.5651,408,54907228,PNG to PDF,--strip
+HTTPie,strip,0,7.802,1509,38427031,offline GET,--strip
+img2pdf,strip,1,3.7702,408,54907228,PNG to PDF,--strip
+HTTPie,strip,1,7.5928,1509,38427031,offline GET,--strip
+img2pdf,strip,2,3.6755,408,54907228,PNG to PDF,--strip
+HTTPie,strip,2,7.5072,1509,38427031,offline GET,--strip
+img2pdf,strip,3,3.6464,408,54907228,PNG to PDF,--strip
+HTTPie,strip,3,8.0028,1509,38427031,offline GET,--strip
+img2pdf,strip,4,3.6962,408,54907228,PNG to PDF,--strip
+HTTPie,strip,4,7.4782,1509,38427031,offline GET,--strip
+img2pdf,strip,5,3.6621,408,54907228,PNG to PDF,--strip
+HTTPie,strip,5,7.9754,1509,38427031,offline GET,--strip
+Umi-OCR,qt,0,10.1805,1556,159183775,visible: ['Umi-OCR v2.1.5'],--pyside2-minimal
+LabelImg,qt,0,2.8395,275,63728841,visible: ['labelImg'],--pyqt5-minimal
+Umi-OCR,qt,1,9.833,1556,159183775,visible: ['Umi-OCR v2.1.5'],--pyside2-minimal
+LabelImg,qt,1,2.5006,275,63728841,visible: ['labelImg'],--pyqt5-minimal
+Umi-OCR,qt,2,8.8046,1556,159183775,visible: ['Umi-OCR v2.1.5'],--pyside2-minimal
+LabelImg,qt,2,2.5671,275,63728841,visible: ['labelImg'],--pyqt5-minimal
+Umi-OCR,qt,3,9.0019,1556,159183775,visible: ['Umi-OCR v2.1.5'],--pyside2-minimal
+LabelImg,qt,3,2.2933,275,63728841,visible: ['labelImg'],--pyqt5-minimal
+Umi-OCR,qt,4,9.4505,1556,159183775,visible: ['Umi-OCR v2.1.5'],--pyside2-minimal
+LabelImg,qt,4,2.5071,275,63728841,visible: ['labelImg'],--pyqt5-minimal
+Umi-OCR,qt,5,9.1059,1556,159183775,visible: ['Umi-OCR v2.1.5'],--pyside2-minimal
+LabelImg,qt,5,2.4959,275,63728841,visible: ['labelImg'],--pyqt5-minimal
