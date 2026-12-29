@@ -44,5 +44,84 @@ class TrimTests(unittest.TestCase):
             self.assertFalse(packer.nicegui_allows(path, plan))
 
 
+class RuntimeDiscoveryTests(unittest.TestCase):
+    def test_no_unconditional_runtime_probe(self):
+        with tempfile.TemporaryDirectory() as folder:
+            script = Path(folder) / 'main.py'
+            script.write_text('pass\n', encoding='utf-8')
+            env = packer.Environment(str(script), [], 'launcher')
+            roots, errors = packer.discover_runtime_roots(env, str(script))
+            self.assertEqual(errors, [])
+            self.assertEqual(roots, set())
+
+    def test_asset_python_imports_trigger_runtime_extensions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            script = root / 'main.py'
+            script.write_text('pass\n', encoding='utf-8')
+            payload = root / 'payload'
+            payload.mkdir()
+            (payload / 'runtime.py').write_text('import asyncio\n', encoding='utf-8')
+            env = packer.Environment(str(script), [], 'launcher')
+            sources = packer.asset_python_sources(env, ['payload'], str(root / 'out'))
+            self.assertEqual([rel for _path, rel in sources], ['payload/runtime.py'])
+            roots, errors = packer.discover_runtime_roots(env, str(script), '', sources)
+            self.assertEqual(errors, [])
+            names = {Path(path).name.lower() for path in roots}
+            if (Path(env.dll_dir) / '_asyncio.pyd').is_file():
+                self.assertIn('_asyncio.pyd', names)
+            for forbidden in ('_sqlite3.pyd', '_ssl.pyd', '_zstd.pyd', '_hashlib.pyd'):
+                self.assertNotIn(forbidden, names)
+
+    def test_explicit_runtime_modules_are_included(self):
+        with tempfile.TemporaryDirectory() as folder:
+            script = Path(folder) / 'main.py'
+            script.write_text('pass\n', encoding='utf-8')
+            env = packer.Environment(str(script), [], 'launcher')
+            if not (Path(env.dll_dir) / '_ssl.pyd').is_file():
+                self.skipTest('_ssl extension unavailable')
+            roots, errors = packer.discover_runtime_roots(env, str(script), 'ssl')
+            self.assertEqual(errors, [])
+            self.assertIn('_ssl.pyd', {Path(path).name.lower() for path in roots})
+
+    def test_multiprocessing_includes_ctypes_runtime(self):
+        with tempfile.TemporaryDirectory() as folder:
+            script = Path(folder) / 'main.py'
+            script.write_text('import multiprocessing\n', encoding='utf-8')
+            env = packer.Environment(str(script), [], 'launcher')
+            if not (Path(env.dll_dir) / '_ctypes.pyd').is_file():
+                self.skipTest('_ctypes extension unavailable')
+            roots, errors = packer.discover_runtime_roots(env, str(script))
+            self.assertEqual(errors, [])
+            self.assertIn('_ctypes.pyd', {Path(path).name.lower() for path in roots})
+            for forbidden in ('_sqlite3.pyd', '_ssl.pyd', '_zstd.pyd', '_hashlib.pyd'):
+                self.assertNotIn(forbidden, {Path(path).name.lower() for path in roots})
+
+    def test_site_imports_follow_planned_dists(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            site_dir = root / 'site'
+            package = site_dir / 'demo'
+            package.mkdir(parents=True)
+            (package / '__init__.py').write_text('from . import helper\n', encoding='utf-8')
+            (package / 'helper.py').write_text('import ssl\n', encoding='utf-8')
+            info = site_dir / 'demo-1.0.dist-info'
+            info.mkdir()
+            (info / 'METADATA').write_text('Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n', encoding='utf-8')
+            (info / 'top_level.txt').write_text('demo\n', encoding='utf-8')
+            (info / 'RECORD').write_text('demo/__init__.py,,\ndemo/helper.py,,\n', encoding='utf-8')
+            script = root / 'main.py'
+            script.write_text('import demo\n', encoding='utf-8')
+            env = packer.Environment(str(script), [str(site_dir)], 'launcher')
+            if not (Path(env.dll_dir) / '_ssl.pyd').is_file():
+                self.skipTest('_ssl extension unavailable')
+            env.planned_dists = set()
+            roots, _errors = packer.discover_runtime_roots(env, str(script))
+            self.assertNotIn('_ssl.pyd', {Path(path).name.lower() for path in roots})
+            env.planned_dists = {(str(site_dir), packer.norm_dist('demo'))}
+            roots, _errors = packer.discover_runtime_roots(env, str(script))
+            self.assertIn('_ssl.pyd', {Path(path).name.lower() for path in roots})
+
+
 if __name__ == '__main__':
     unittest.main()

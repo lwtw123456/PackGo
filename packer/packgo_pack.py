@@ -19,11 +19,13 @@ import sys
 import sysconfig
 import zipfile
 
-RUNTIME_HEALTH_TARGETS = (
-    "json", "random", "decimal", "hashlib", "uuid", "statistics",
-    "bz2", "lzma", "zipfile", "sqlite3", "ssl", "ctypes", "zlib",
-    "xml.etree.ElementTree", "multiprocessing", "asyncio", "threading",
-)
+RUNTIME_EXTENSION_TRIGGERS = {
+    "asyncio": ("_asyncio", "_overlapped", "select"),
+    "multiprocessing": ("_multiprocessing", "_winapi", "_ctypes"),
+    "tkinter": ("_tkinter",),
+    "ctypes": ("_ctypes",),
+    "xml": ("pyexpat", "_elementtree"),
+}
 
 SKIP_LIB_TOP = {"site-packages", "test", "tests", "idlelib", "turtledemo",
                 "ensurepip", "venv", "__pycache__"}
@@ -2178,6 +2180,7 @@ class Environment(object):
         self.version_tag = "%d%d" % (sys.version_info[0], sys.version_info[1])
         self.builtins = set(sys.builtin_module_names)
         self.stdlib_tops = set(getattr(sys, "stdlib_module_names", ()))
+        self.planned_dists = None
         self.dists = index_dists(site_dirs)
         self.by_name = {}
         self.top_owner = {}
@@ -2423,46 +2426,7 @@ def split_runtime_spec(value):
             if item.strip().strip('"')]
 
 
-def probe_extension_modules(names, roots):
-    if not names:
-        return set()
-    code = "\n".join((
-        "import json, sys",
-        "for name in %r:" % (list(names),),
-        "    try:",
-        "        __import__(name)",
-        "    except Exception:",
-        "        pass",
-        "files = []",
-        "for module in list(sys.modules.values()):",
-        "    path = getattr(module, '__file__', None) or ''",
-        "    if path.lower().endswith('.pyd'):",
-        "        files.append(path)",
-        "sys.stdout.write(json.dumps(files))",
-    ))
-    try:
-        completed = subprocess.run([sys.executable, "-I", "-s", "-S", "-c", code],
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   timeout=120)
-    except (OSError, subprocess.SubprocessError):
-        return set()
-    try:
-        payload = json.loads(completed.stdout.decode("utf-8", "replace").strip())
-    except ValueError:
-        return set()
-    found = set()
-    for path in payload:
-        if not isinstance(path, str) or not os.path.isfile(path):
-            continue
-        normal = os.path.normcase(os.path.normpath(path))
-        for root in roots:
-            if normal.startswith(os.path.normcase(os.path.normpath(root))):
-                found.add(os.path.normpath(path))
-                break
-    return found
-
-
-def discover_runtime_roots(env, main_script, extra_spec=""):
+def discover_runtime_roots(env, main_script, extra_spec="", asset_sources=()):
     roots = set()
     errors = []
     queue = deque()
@@ -2500,17 +2464,20 @@ def discover_runtime_roots(env, main_script, extra_spec=""):
     for name in scan_imports(env, main_script, module_name, False):
         queue.append(name)
 
-    if sys.platform == "win32":
-        queue.extend((
-            "_asyncio", "_overlapped", "_multiprocessing", "_winapi",
-            "select", "_socket", "unicodedata",
-        ))
+    for path, rel in asset_sources:
+        rel = rel.replace("\\", "/")
+        if not rel.lower().endswith(".py"):
+            continue
+        parts = rel[:-3].split("/")
+        is_package = parts[-1] == "__init__"
+        if is_package:
+            parts = parts[:-1]
+        if not parts or not all(part.isidentifier() for part in parts):
+            continue
+        for name in scan_imports(env, path, ".".join(parts), is_package):
+            queue.append(name)
 
-    queue.extend((
-        "pyexpat", "_elementtree", "_decimal", "_hashlib", "_uuid",
-        "_statistics",
-    ))
-
+    planned_dists = getattr(env, "planned_dists", None)
     while queue:
         dotted = queue.popleft()
         if not dotted or dotted in seen_modules:
@@ -2520,17 +2487,19 @@ def discover_runtime_roots(env, main_script, extra_spec=""):
             if dotted in extras:
                 errors.append('conflicting runtime options: -tkinter and ' + dotted)
             continue
-        if dotted == "asyncio" or dotted.startswith("asyncio."):
-            queue.extend(("_overlapped", "_asyncio"))
-        if dotted == "multiprocessing" or dotted.startswith("multiprocessing."):
-            queue.extend(("_multiprocessing", "_winapi"))
-        kind, path, _root = env.resolve(dotted)
+        for extension in RUNTIME_EXTENSION_TRIGGERS.get(dotted.split(".")[0], ()):
+            queue.append(extension)
+        kind, path, root = env.resolve(dotted)
         if kind == "builtin":
             continue
         if kind == "missing":
             if dotted in extras:
                 errors.append("extra module not found: " + dotted)
             continue
+        if kind == "site" and planned_dists is not None:
+            owner = env.owner_of_module(dotted, path, root)
+            if owner is None or (owner.site_root, norm_dist(owner.name)) not in planned_dists:
+                continue
         lower = path.lower() if path else ""
         if lower.endswith(".pyd"):
             if kind == "stdlib":
@@ -2546,9 +2515,6 @@ def discover_runtime_roots(env, main_script, extra_spec=""):
         for name in scan_imports(env, path, dotted, is_package,
                                  top_level_only=top_level_only):
             queue.append(name)
-
-    roots.update(probe_extension_modules(RUNTIME_HEALTH_TARGETS,
-                                         (env.dll_dir, env.stdlib)))
 
     return roots, errors
 
@@ -2741,6 +2707,19 @@ def plan_assets(env, specs, output_dir):
             seen.add(key)
             plans.append((full, rel))
     return plans, errors
+
+
+def asset_python_sources(env, specs, output_dir):
+    plans, _errors = plan_assets(env, specs, output_dir)
+    sources = []
+    for full, rel in plans:
+        rel = rel.replace(os.sep, "/")
+        if os.path.isdir(full):
+            for path, sub in iter_py(full):
+                sources.append((path, posixpath.join(rel, sub.replace(os.sep, "/"))))
+        elif full.lower().endswith(".py"):
+            sources.append((full, rel))
+    return sources
 
 
 def copy_assets(env, data_dir, specs, output_dir):
@@ -3141,6 +3120,9 @@ def collect(env, data_dir, main_script, errors, dry_run=False,
             copy_dist(env, data_dir, dist, strip=strip, pywin32_plan=plan,
                       scripts=scripts)
 
+    if dry_run:
+        env.planned_dists = set(seen_dists)
+
     return warnings
 
 
@@ -3300,7 +3282,8 @@ def main(argv=None):
         if '-tkinter' in split_runtime_spec(extra) and (need_tk or any(
                 os.path.basename(item).lower() == '_tkinter.pyd' for item in split_runtime_spec(extra))):
             return discard_output(out_dir, 2, 'cannot exclude explicitly requested tkinter')
-        roots, runtime_errors = discover_runtime_roots(env, script, extra)
+        roots, runtime_errors = discover_runtime_roots(
+            env, script, extra, asset_python_sources(env, args.assets, out_dir))
         if runtime_errors:
             for item in runtime_errors:
                 log("  ! " + item)

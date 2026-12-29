@@ -69,14 +69,13 @@ class PackingTests(unittest.TestCase):
         Path(env.dll_dir).mkdir()
         tk = Path(env.dll_dir) / '_tkinter.pyd'
         tk.touch()
-        with patch.object(pack, 'probe_extension_modules', return_value=set()):
-            roots, errors = pack.discover_runtime_roots(env, str(self.script))
-            self.assertIn(str(tk), roots)
-            roots, errors = pack.discover_runtime_roots(env, str(self.script), '-tkinter')
-            self.assertNotIn(str(tk), roots)
-            self.assertFalse(errors)
-            _, errors = pack.discover_runtime_roots(env, str(self.script), '-tkinter,tkinter')
-            self.assertTrue(errors)
+        roots, errors = pack.discover_runtime_roots(env, str(self.script))
+        self.assertIn(str(tk), roots)
+        roots, errors = pack.discover_runtime_roots(env, str(self.script), '-tkinter')
+        self.assertNotIn(str(tk), roots)
+        self.assertFalse(errors)
+        _, errors = pack.discover_runtime_roots(env, str(self.script), '-tkinter,tkinter')
+        self.assertTrue(errors)
 
 
 if __name__ == '__main__':

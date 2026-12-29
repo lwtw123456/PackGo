@@ -22,7 +22,7 @@
 #include "packgo_icon.h"
 
 #ifndef PACKGO_PACK_VERSION
-#define PACKGO_PACK_VERSION "1.1.0"
+#define PACKGO_PACK_VERSION "1.2.1"
 #endif
 
 namespace {
