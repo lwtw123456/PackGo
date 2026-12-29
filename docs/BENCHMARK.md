@@ -46,6 +46,19 @@
 
 img2pdf 的 `gui()` 函数内部导入 Tk。常规 `trim` 保留这个可选功能，因此包含 Tcl/Tk 资源。仅发布 CLI 时，额外的 `cli-no-tk` 测得 **48.5 MiB / 3.72 秒 / 392 文件**，不计入同参数加速对照。不要对实际需要 Tk 的项目使用此选项。
 
+## 与 PyInstaller / Nuitka 对比
+
+2026-12-29，同一台机器与同一份 Umi-OCR 2.1.5 源码和依赖，完整单次打包（无预热）对照。体积为首次启动前产物总字节数，所有结果均通过 `Umi-OCR v2.1.5` 主窗口验证。原始数据见 [竞品对比 CSV](benchmark-competitors.csv)，脚本见 [benchmark_competitors.py](../tools/benchmark_competitors.py)。
+
+| 打包器 | 配置 | 体积 | 打包耗时 | 文件数 |
+|---|---|---:|---:|---:|
+| PackGo 1.2.1 | `--strip --runtime-dlls --pyside2-minimal` | **132.0 MiB** | **5.46 秒** | 1299 |
+| PackGo 1.2.1 | 完整包 | 418.4 MiB | 5.96 秒 | 3301 |
+| PyInstaller 6.22.3 | `--onedir --windowed` | 294.6 MiB | 86.71 秒 | 2517 |
+| Nuitka 4.4.4 | `--standalone --enable-plugin=pyside2 --windows-console-mode=disable` | 336.5 MiB | 1854.41 秒 | 2279 |
+
+PackGo `trim` 相比 PyInstaller 打包快 15.9 倍、体积小 55.2%，相比 Nuitka 打包快 339.6 倍、体积小 60.8%。PackGo `full` 体积比 PyInstaller 大 42.1%、比 Nuitka 大 24.4%，但打包耗时仍分别快 14.6 倍和 311.4 倍。Nuitka 4.4.4 在此负载下需要约 31 分钟，脚本已将单次超时设为 7200 秒；重复测量时可用 `--packers` 只选单个打包器，或用 `--warmup` 增加预热轮。
+
 ## 复现（仓库根目录，PowerShell）
 
 需要 Git、uv、CMake 和 MSVC。依赖清单是本次测量使用的独立环境快照，不代表每个项目都需要其中的全部包。个别包可能需要本地编译。
@@ -59,6 +72,9 @@ uv pip install --python $py --target "$env:PYTHONUSERBASE/Python310/site-package
 git clone --no-checkout --filter=blob:none https://github.com/hiroi-sora/Umi-OCR.git build/bench/source
 git -C build/bench/source checkout 83173efc4f4453b41223ea96d63d44534bf0505c -- UmiOCR-data
 & $py tools/benchmark_packaging.py --runs 5 --profiles trim full qt strip cli-no-tk --out matrix-results/optimized/speed
+uv pip install --python $py --target build/bench/tools/pyinstaller "pyinstaller==6.22.3"
+uv pip install --python $py --target build/bench/tools/nuitka "nuitka==4.4.4"
+& $py tools/benchmark_competitors.py --runs 1 --out matrix-results/competitors
 ```
 
 已有对应源码可跳过 Git 步骤，用 `--umi` 指向包含上游 `main.py` 的 `UmiOCR-data` 目录。可传 `--projects HTTPie img2pdf` 测子集。报告目录包含逐轮 `timings.csv` 和打包日志，重复执行请另选 `--out`。CSV 中 `round_zero_is_warmup` 为轮次编号。脚本只清理自己创建的临时输出。依赖与源码留在 `build/bench`，不写入系统 Python。

@@ -1,0 +1,5 @@
+project,packer,version,round_zero_is_warmup,seconds,files,bytes,verification,flags
+Umi-OCR,packgo-full,packgo 1.2.1,1,5.956,3301,438757691,visible: ['Umi-OCR v2.1.5'],
+Umi-OCR,packgo-trim,packgo 1.2.1,1,5.4605,1299,138453738,visible: ['Umi-OCR v2.1.5'],--strip --runtime-dlls --pyside2-minimal
+Umi-OCR,pyinstaller,6.22.3,1,86.7059,2517,308865419,visible: ['Umi-OCR v2.1.5'],--onedir --windowed
+Umi-OCR,nuitka,4.4.4,1,1854.41,2279,352801493,visible: ['Umi-OCR v2.1.5'],--standalone --enable-plugin=pyside2 --windows-console-mode=disable

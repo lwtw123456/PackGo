@@ -21,6 +21,15 @@
 
 [全部配置和复现步骤](docs/BENCHMARK.md) · [逐轮原始数据](docs/benchmark-optimized.csv) · [测速脚本](tools/benchmark_packaging.py)
 
+## 与 PyInstaller / Nuitka 对比
+
+| 打包器 | 配置 | 体积 | 打包耗时 | 文件数 |
+|---|---|---:|---:|---:|
+| PackGo 1.2.1 | `--strip --runtime-dlls --pyside2-minimal` | **132.0 MiB** | **5.46 秒** | 1299 |
+| PackGo 1.2.1 | `--pyside2-minimal` | **151.8 MiB** | **2.82 秒** | 1556 |
+| PyInstaller 6.22.3 | `--onedir --windowed` | 294.6 MiB | 86.71 秒 | 2517 |
+| Nuitka 4.4.4 | `--standalone --enable-plugin=pyside2 --windows-console-mode=disable` | 336.5 MiB | 1854.41 秒 | 2279 |
+
 ## 安装
 
 ### pip（推荐）
