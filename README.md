@@ -8,7 +8,7 @@
 
 **Umi-OCR 仅开启 `--pyside2-minimal`：151.8 MiB，2.82 秒。** 叠加运行时裁剪与 `--strip` 可进一步减少体积，但需要更多时间分析依赖。下表列出本轮通过检查的最小配置，耗时为打包中位数。
 
-| 项目 | 裁剪参数 | 裁剪后 | 体积减幅 | 裁剪耗时 | 完整包 / 耗时 |
+| 项目 | 裁剪参数 | 裁剪后 | 体积减幅 | 耗时 | 完整包 / 耗时 |
 |---|---|---:|---:|---:|---:|
 | [Umi-OCR 2.1.5](https://github.com/hiroi-sora/Umi-OCR/tree/83173efc4f4453b41223ea96d63d44534bf0505c/UmiOCR-data) | `--pyside2-minimal --strip --runtime-dlls` | **139.1 MiB** | 66.8% | 4.83 秒 | 418.4 MiB / 3.43 秒 |
 | [LabelImg 1.8.6](https://pypi.org/project/labelImg/1.8.6/)（Qt 图像标注） | `--pyqt5-minimal --strip --runtime-dlls` | **56.9 MiB** | 67.1% | 2.28 秒 | 172.8 MiB / 2.41 秒 |
