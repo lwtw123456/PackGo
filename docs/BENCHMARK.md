@@ -15,7 +15,7 @@
 
 ## 方法
 
-- 2026-12-28，Windows 11 专业版 10.0.26300，AMD Ryzen 5 5600（6 核 12 线程），16 GB 内存，Colorful CN600 1TB PRO NVMe。源文件和输出均在 C 盘。CPython 3.10.22 x64，Visual Studio 2022 Release x64。未清空系统文件缓存。
+- 2026-12-29，Windows 11 专业版 10.0.26300，AMD Ryzen 5 5600（6 核 12 线程），16 GB 内存，Colorful CN600 1TB PRO NVMe。源文件和输出均在 C 盘。CPython 3.10.22 x64，Visual Studio 2022 Release x64，PackGo 1.2.1 Release x64。未清空系统文件缓存。
 - 每轮按表中顺序串行执行。第 0 轮预热，不计入统计；其后 5 轮每次使用新的临时目录。各项目先跑 `trim` 再跑 `full`，不复用产物。随后测适用的 `qt`、`strip` 和 `cli-no-tk`。每组均有独立预热。
 - 用 `time.perf_counter()` 计量从创建 `packgo_pack.exe` 进程前到该进程退出后的墙钟时间，含解释器启动、依赖分析、文件复制与生成启动器。排除下载、环境准备、编译 PackGo、生成薄入口、统计体积、运行验证和清理。打包和验证任何一步失败都会停止该次基准，不剔除慢样本。
 - 体积为应用首次启动前所有文件的字节数之和，1 MiB = 1,048,576 字节。README 报告正式轮中位数，减幅按原始字节数计算；不能据此推断冷缓存耗时或其他机器上的表现。
@@ -37,27 +37,28 @@
 
 | 项目 | 单项裁剪 | 组合裁剪 `trim` | 完整包 `full` |
 |---|---:|---:|---:|
-| Umi-OCR | 151.8 / 2.82 / 1556 | 139.1 / 4.83 / 1311 | 418.4 / 3.43 / 3301 |
-| LabelImg | 60.8 / 1.75 / 275 | 56.9 / 2.28 / 242 | 172.8 / 2.41 / 2787 |
-| img2pdf | 52.4 / 1.41 / 408 | 58.6 / 4.34 / 1666 | 52.7 / 1.53 / 459 |
-| HTTPie | 36.6 / 1.93 / 1509 | 32.8 / 3.59 / 1493 | 37.3 / 2.06 / 1745 |
+| Umi-OCR | 151.8 / 3.97 / 1556 | 132.0 / 5.47 / 1299 | 418.4 / 5.62 / 3301 |
+| LabelImg | 60.8 / 1.95 / 275 | 48.5 / 2.18 / 224 | 172.8 / 4.47 / 2787 |
+| img2pdf | 52.4 / 1.83 / 408 | 50.2 / 2.94 / 1648 | 52.7 / 1.92 / 459 |
+| HTTPie | 36.6 / 2.97 / 1509 | 30.7 / 4.58 / 1486 | 37.3 / 3.21 / 1745 |
 
-同机、同依赖、同 `trim` 参数对比上一轮，Umi-OCR 从 14.64 秒降至 4.83 秒，LabelImg 从 4.28 秒降至 2.28 秒，img2pdf 从 14.50 秒降至 4.34 秒，HTTPie 从 18.05 秒降至 3.59 秒。这是端到端时间，包含目录快照、导入缓存和 Windows 原生并行复制的综合收益，不代表单一阶段的加速倍数。额外逐文件对照了四个组合裁剪包，文件路径和内容相同（标准库 ZIP 比较解包内容）。
+同机、同依赖、同 `trim` 参数对比上一轮（2026-12-28 数据），四个组合裁剪包的体积分别从 139.1 / 56.9 / 58.6 / 32.8 MiB 降至 132.0 / 48.5 / 50.2 / 30.7 MiB，打包耗时中位数分别为 5.47 / 2.18 / 2.94 / 4.58 秒（上一轮为 4.83 / 2.28 / 4.34 / 3.59 秒）。本轮未重复逐文件内容对照。
 
-img2pdf 的 `gui()` 函数内部导入 Tk。常规 `trim` 保留这个可选功能，因此包含 Tcl/Tk 资源。仅发布 CLI 时，额外的 `cli-no-tk` 测得 **48.5 MiB / 3.72 秒 / 392 文件**，不计入同参数加速对照。不要对实际需要 Tk 的项目使用此选项。
+img2pdf 的 `gui()` 函数内部导入 Tk。常规 `trim` 保留这个可选功能，因此包含 Tcl/Tk 资源。仅发布 CLI 时，额外的 `cli-no-tk` 测得 **40.1 MiB / 2.38 秒 / 374 文件**，不计入同参数加速对照。不要对实际需要 Tk 的项目使用此选项。
 
 ## 与 PyInstaller / Nuitka 对比
 
-2026-12-29，同一台机器与同一份 Umi-OCR 2.1.5 源码和依赖，完整单次打包（无预热）对照。体积为首次启动前产物总字节数，所有结果均通过 `Umi-OCR v2.1.5` 主窗口验证。原始数据见 [竞品对比 CSV](benchmark-competitors.csv)，脚本见 [benchmark_competitors.py](../tools/benchmark_competitors.py)。
+2026-12-29 清缓存后重跑，同一台机器与同一份 Umi-OCR 2.1.5 源码和依赖，完整单次打包（无预热）对照。运行前已删除 `%LOCALAPPDATA%\pyinstaller` 与 `%LOCALAPPDATA%\Nuitka` 缓存。体积为首次启动前产物总字节数，所有结果均通过 `Umi-OCR v2.1.5` 主窗口验证。原始数据见 [竞品对比 CSV](benchmark-competitors.csv)，脚本见 [benchmark_competitors.py](../tools/benchmark_competitors.py)。
 
 | 打包器 | 配置 | 体积 | 打包耗时 | 文件数 |
 |---|---|---:|---:|---:|
-| PackGo 1.2.1 | `--strip --runtime-dlls --pyside2-minimal` | **132.0 MiB** | **5.46 秒** | 1299 |
-| PackGo 1.2.1 | 完整包 | 418.4 MiB | 5.96 秒 | 3301 |
-| PyInstaller 6.22.3 | `--onedir --windowed` | 294.6 MiB | 86.71 秒 | 2517 |
-| Nuitka 4.4.4 | `--standalone --enable-plugin=pyside2 --windows-console-mode=disable` | 336.5 MiB | 1854.41 秒 | 2279 |
+| PackGo 1.2.1 | `--strip --runtime-dlls --pyside2-minimal` | **132.0 MiB** | 5.39 秒 | 1299 |
+| PackGo 1.2.1 | 仅 `--pyside2-minimal` | 151.8 MiB | 3.84 秒 | 1556 |
+| PackGo 1.2.1 | 完整包 | 418.4 MiB | 5.44 秒 | 3301 |
+| PyInstaller 6.22.3 | `--onedir --windowed` | 294.6 MiB | 85.70 秒 | 2517 |
+| Nuitka 4.4.4 | `--standalone --enable-plugin=pyside2 --windows-console-mode=disable` | 336.5 MiB | 2235.82 秒 | 2279 |
 
-PackGo `trim` 相比 PyInstaller 打包快 15.9 倍、体积小 55.2%，相比 Nuitka 打包快 339.6 倍、体积小 60.8%。PackGo `full` 体积比 PyInstaller 大 42.1%、比 Nuitka 大 24.4%，但打包耗时仍分别快 14.6 倍和 311.4 倍。Nuitka 4.4.4 在此负载下需要约 31 分钟，脚本已将单次超时设为 7200 秒；重复测量时可用 `--packers` 只选单个打包器，或用 `--warmup` 增加预热轮。
+PackGo `trim` 相比 PyInstaller 打包快 15.9 倍、体积小 55.2%，相比 Nuitka 打包快 414.6 倍、体积小 60.8%。仅 `--pyside2-minimal` 的包相比 PyInstaller 打包快 22.3 倍、体积小 48.5%，相比 Nuitka 打包快 582.9 倍、体积小 54.9%，但比 `trim` 大 15.0%。PackGo `full` 体积比 PyInstaller 大 42.1%、比 Nuitka 大 24.4%，但打包耗时仍分别快 15.8 倍和 411.3 倍。Nuitka 4.4.4 在清空缓存后需要约 37.3 分钟，脚本已将单次超时设为 7200 秒；重复测量时可用 `--packers` 只选单个打包器，或用 `--warmup` 增加预热轮。
 
 ## 复现（仓库根目录，PowerShell）
 
@@ -74,7 +75,10 @@ git -C build/bench/source checkout 83173efc4f4453b41223ea96d63d44534bf0505c -- U
 & $py tools/benchmark_packaging.py --runs 5 --profiles trim full qt strip cli-no-tk --out matrix-results/optimized/speed
 uv pip install --python $py --target build/bench/tools/pyinstaller "pyinstaller==6.22.3"
 uv pip install --python $py --target build/bench/tools/nuitka "nuitka==4.4.4"
+Remove-Item -Recurse -Force "$env:LOCALAPPDATA\pyinstaller", "$env:LOCALAPPDATA\Nuitka" -ErrorAction SilentlyContinue
 & $py tools/benchmark_competitors.py --runs 1 --out matrix-results/competitors
 ```
+
+对比脚本默认包含 `packgo-full`、`packgo-trim`、`packgo-qt`、`pyinstaller`、`nuitka`，其中 `packgo-qt` 仅传 `--pyside2-minimal`。
 
 已有对应源码可跳过 Git 步骤，用 `--umi` 指向包含上游 `main.py` 的 `UmiOCR-data` 目录。可传 `--projects HTTPie img2pdf` 测子集。报告目录包含逐轮 `timings.csv` 和打包日志，重复执行请另选 `--out`。CSV 中 `round_zero_is_warmup` 为轮次编号。脚本只清理自己创建的临时输出。依赖与源码留在 `build/bench`，不写入系统 Python。

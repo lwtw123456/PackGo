@@ -6,18 +6,18 @@
 
 ## 裁剪后的体积与打包速度
 
-**Umi-OCR 仅开启 `--pyside2-minimal`：151.8 MiB，2.82 秒。** 叠加运行时裁剪与 `--strip` 可进一步减少体积，但需要更多时间分析依赖。下表列出本轮通过检查的最小配置，耗时为打包中位数。
+**Umi-OCR 仅开启 `--pyside2-minimal`：151.8 MiB，3.97 秒。** 叠加运行时裁剪与 `--strip` 可进一步减少体积，但需要更多时间分析依赖。下表列出本轮通过检查的最小配置，耗时为打包中位数。
 
 | 项目 | 裁剪参数 | 裁剪后 | 体积减幅 | 耗时 | 完整包 / 耗时 |
 |---|---|---:|---:|---:|---:|
-| [Umi-OCR 2.1.5](https://github.com/hiroi-sora/Umi-OCR/tree/83173efc4f4453b41223ea96d63d44534bf0505c/UmiOCR-data) | `--pyside2-minimal --strip --runtime-dlls` | **139.1 MiB** | 66.8% | 4.83 秒 | 418.4 MiB / 3.43 秒 |
-| [LabelImg 1.8.6](https://pypi.org/project/labelImg/1.8.6/)（Qt 图像标注） | `--pyqt5-minimal --strip --runtime-dlls` | **56.9 MiB** | 67.1% | 2.28 秒 | 172.8 MiB / 2.41 秒 |
-| [img2pdf 0.6.1](https://pypi.org/project/img2pdf/0.6.1/)（图片转 PDF） | `--strip --runtime-dlls=-tkinter`（仅 CLI） | **48.5 MiB** | 7.9% | 3.72 秒 | 52.7 MiB / 1.53 秒 |
-| [HTTPie 3.2.4](https://pypi.org/project/httpie/3.2.4/)（HTTP 命令行客户端） | `--strip --runtime-dlls` | **32.8 MiB** | 12.1% | 3.59 秒 | 37.3 MiB / 2.06 秒 |
+| [Umi-OCR 2.1.5](https://github.com/hiroi-sora/Umi-OCR/tree/83173efc4f4453b41223ea96d63d44534bf0505c/UmiOCR-data) | `--pyside2-minimal --strip --runtime-dlls` | **132.0 MiB** | 68.4% | 5.47 秒 | 418.4 MiB / 5.62 秒 |
+| [LabelImg 1.8.6](https://pypi.org/project/labelImg/1.8.6/)（Qt 图像标注） | `--pyqt5-minimal --strip --runtime-dlls` | **48.5 MiB** | 71.9% | 2.18 秒 | 172.8 MiB / 4.47 秒 |
+| [img2pdf 0.6.1](https://pypi.org/project/img2pdf/0.6.1/)（图片转 PDF） | `--strip --runtime-dlls=-tkinter`（仅 CLI） | **40.1 MiB** | 23.8% | 2.38 秒 | 52.7 MiB / 1.92 秒 |
+| [HTTPie 3.2.4](https://pypi.org/project/httpie/3.2.4/)（HTTP 命令行客户端） | `--strip --runtime-dlls` | **30.7 MiB** | 17.7% | 4.58 秒 | 37.3 MiB / 3.21 秒 |
 
-优先速度时，LabelImg 只开 `--pyqt5-minimal` 是 60.8 MiB、1.75 秒；img2pdf 只开 `--strip` 是 52.4 MiB、1.41 秒。
+优先速度时，LabelImg 只开 `--pyqt5-minimal` 是 60.8 MiB、1.95 秒；img2pdf 只开 `--strip` 是 52.4 MiB、1.83 秒。
 
-2026-12-28，Windows 11、Ryzen 5 5600、16 GB 内存、NVMe SSD，CPython 3.10.22 x64，PackGo Release x64。每组预热 1 次，再串行测 5 次，报告中位数。
+2026-12-29，Windows 11、Ryzen 5 5600、16 GB 内存、NVMe SSD，CPython 3.10.22 x64，PackGo 1.2.1 Release x64。每组预热 1 次，再串行测 5 次，报告中位数。
 
 [全部配置和复现步骤](docs/BENCHMARK.md) · [逐轮原始数据](docs/benchmark-optimized.csv) · [测速脚本](tools/benchmark_packaging.py)
 
@@ -25,10 +25,11 @@
 
 | 打包器 | 配置 | 体积 | 打包耗时 | 文件数 |
 |---|---|---:|---:|---:|
-| PackGo 1.2.1 | `--strip --runtime-dlls --pyside2-minimal` | **132.0 MiB** | **5.46 秒** | 1299 |
-| PackGo 1.2.1 | `--pyside2-minimal` | **151.8 MiB** | **2.82 秒** | 1556 |
-| PyInstaller 6.22.3 | `--onedir --windowed` | 294.6 MiB | 86.71 秒 | 2517 |
-| Nuitka 4.4.4 | `--standalone --enable-plugin=pyside2 --windows-console-mode=disable` | 336.5 MiB | 1854.41 秒 | 2279 |
+| PackGo 1.2.1 | `--strip --runtime-dlls --pyside2-minimal` | **132.0 MiB** | 5.39 秒 | 1299 |
+| PackGo 1.2.1 | `--pyside2-minimal` | 151.8 MiB | **3.84 秒** | 1556 |
+| PackGo 1.2.1 | 完整包 | 418.4 MiB | 5.44 秒 | 3301 |
+| PyInstaller 6.22.3 | `--onedir --windowed` | 294.6 MiB | 85.70 秒 | 2517 |
+| Nuitka 4.4.4 | `--standalone --enable-plugin=pyside2 --windows-console-mode=disable` | 336.5 MiB | 2235.82 秒 | 2279 |
 
 ## 安装
 

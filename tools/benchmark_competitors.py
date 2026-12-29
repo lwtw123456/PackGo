@@ -13,11 +13,12 @@ from benchmark_packaging import BASE, PACKER, smoke, workspace
 ROOT = Path(__file__).resolve().parents[1]
 DEPS = BASE / 'deps/Python310/site-packages'
 TOOLS = BASE / 'tools'
-PACKERS = ['packgo-full', 'packgo-trim', 'pyinstaller', 'nuitka']
+PACKERS = ['packgo-full', 'packgo-trim', 'packgo-qt', 'pyinstaller', 'nuitka']
 DATA = ('qt_res', 'i18n', 'about.json', 'py_src')
 FLAGS = {
     'packgo-full': '',
     'packgo-trim': '--strip --runtime-dlls --pyside2-minimal',
+    'packgo-qt': '--pyside2-minimal',
     'pyinstaller': '--onedir --windowed',
     'nuitka': '--standalone --enable-plugin=pyside2 --windows-console-mode=disable',
 }
@@ -71,7 +72,11 @@ def execute(cmd, cwd, env, logfile):
 
 def run_packgo(work, umi, profile, env, logfile):
     dest = work / 'app'
-    flags = ['--strip', '--runtime-dlls', '--pyside2-minimal'] if profile == 'trim' else []
+    flags = {
+        'full': [],
+        'qt': ['--pyside2-minimal'],
+        'trim': ['--strip', '--runtime-dlls', '--pyside2-minimal'],
+    }[profile]
     cmd = [PACKER, umi / 'main.py', '--python', sys.executable, '--out', dest, '--name', 'Umi-OCR',
            '--assets', ','.join(DATA), *flags]
     seconds = execute(cmd, work, env, logfile)
@@ -80,9 +85,10 @@ def run_packgo(work, umi, profile, env, logfile):
         raise RuntimeError('incomplete package')
     check_assets(dest / 'core', umi)
     text = logfile.read_text(encoding='utf-8', errors='replace')
-    if profile == 'trim':
+    if profile in ('qt', 'trim'):
         if 'pyside2-minimal:' not in text:
             raise RuntimeError('Qt trimming did not run: ' + str(logfile))
+    if profile == 'trim':
         if 'runtime DLL closure (' not in text:
             raise RuntimeError('missing runtime DLL closure')
         if any(part.endswith('.dist-info') for p in dest.rglob('*') for part in p.parts):
@@ -118,7 +124,7 @@ def run_nuitka(work, umi, env, logfile):
     dist = work / 'dist'
     cmd = [sys.executable, '-m', 'nuitka', '--standalone', '--enable-plugin=pyside2',
            '--windows-console-mode=disable', '--assume-yes-for-downloads',
-           '--output-dir', dist, '--output-filename=Umi-OCR.exe',
+           f'--output-dir={dist}', '--output-filename=Umi-OCR.exe',
            '--include-package=py_src', '--include-module=umi_about', '--include-module=umi_log',
            '--include-module=call_func', '--include-module=plugin_i18n',
            f'--include-data-dir={umi / "qt_res"}=qt_res',
@@ -145,7 +151,7 @@ def verify(exe, work, logfile):
 def run(packer, umi, env, work, out, index):
     logfile = out / ('%s-%d-%s.log' % (packer, index, work.name))
     if packer.startswith('packgo'):
-        return run_packgo(work, umi, 'trim' if packer == 'packgo-trim' else 'full', env, logfile)
+        return run_packgo(work, umi, packer.removeprefix('packgo-'), env, logfile)
     if packer == 'pyinstaller':
         return run_pyinstaller(work, umi, env, logfile)
     if packer == 'nuitka':
