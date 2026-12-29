@@ -141,6 +141,20 @@ def _publish_env():
             setattr(sys, key, value)
 
 
+def _load_spawn_main(script):
+    current = sys.modules.get("__main__")
+    if getattr(current, "__file__", None) == script:
+        return current
+    if not os.path.isfile(script):
+        return None
+    import runpy
+    module = types.ModuleType("__mp_main__")
+    content = runpy.run_path(script, run_name="__mp_main__")
+    module.__dict__.update(content)
+    sys.modules["__main__"] = sys.modules["__mp_main__"] = module
+    return module
+
+
 def _run_script(script):
     sys.argv = [script] + sys.argv[2:]
     with open(script, "rb") as handle:
@@ -162,6 +176,7 @@ def _run_spawn_child(script):
     except ValueError:
         return False
     code_index = None
+    loaded_main = None
     for index in range(marker - 1, 1, -1):
         if sys.argv[index] == "-c" and index + 1 < marker:
             code_index = index + 1
@@ -174,19 +189,23 @@ def _run_spawn_child(script):
                 names.append("%s=%d" % (key, int(value)))
         if len(names) < 2:
             return False
+        loaded_main = _load_spawn_main(script)
         child_code = ("from multiprocessing.spawn import spawn_main; "
                       "spawn_main(%s)" % ", ".join(names))
     else:
         child_code = sys.argv[code_index]
     sys.argv = ["-c"] + sys.argv[marker:]
-    module = types.ModuleType("__main__")
-    module.__file__ = "<multiprocessing spawn>"
-    module.__package__ = None
-    module.__spec__ = None
-    module.__loader__ = None
-    module.__cached__ = None
-    module.__builtins__ = builtins
-    sys.modules["__main__"] = module
+    if loaded_main is not None:
+        module = loaded_main
+    else:
+        module = types.ModuleType("__main__")
+        module.__file__ = "<multiprocessing spawn>"
+        module.__package__ = None
+        module.__spec__ = None
+        module.__loader__ = None
+        module.__cached__ = None
+        module.__builtins__ = builtins
+        sys.modules["__main__"] = module
     exec(compile(child_code, "<multiprocessing spawn>", "exec"), module.__dict__)
     return True
 
@@ -199,6 +218,9 @@ def _bootstrap():
     scripts = _env("PACKGO_SCRIPTS")
     if not data or not os.path.isdir(data):
         return _fail("Cannot find the data directory:\n%s" % data)
+    if _env("PACKGO_ONEFILE_DIR"):
+        sys._MEIPASS = data
+        sys.frozen = True
     try:
         os.chdir(data)
     except OSError as exc:

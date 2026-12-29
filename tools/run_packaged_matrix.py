@@ -30,7 +30,7 @@ def execute(command, cwd, env, log, timeout):
                 raise
 
 
-def package(python, name, profile, env, log):
+def package(python, name, profile, env, log, onefile=False):
     sample = ROOT / 'samples'
     if name == 'single':
         script = sample / 'matrix_app/single_instance.py'
@@ -57,6 +57,8 @@ def package(python, name, profile, env, log):
         dest = work / 'app'
         report = work / 'report.json'
         cmd = [PACKER, script, '--python', python, '--out', dest, '--name', 'Probe', *flags]
+        if onefile:
+            cmd.append('--onefile')
         log.write_text(subprocess.list2cmdline(list(map(str, cmd))) + '\n', encoding='utf-8')
         rc = execute(cmd, work, env, log, 180)
         if rc:
@@ -64,7 +66,19 @@ def package(python, name, profile, env, log):
         clean = {k: v for k, v in env.items() if not k.startswith(('PYTHON', 'PACKGO', 'QT_', 'QML', 'TCL_', 'TK_'))}
         win = Path(os.environ['SystemRoot'])
         clean['PATH'] = os.pathsep.join(map(str, [win / 'System32', win]))
+        if onefile:
+            if list(dest.iterdir()) != [dest / 'Probe.exe']:
+                raise RuntimeError('expected only Probe.exe')
+            temp = work / 'tmp'
+            temp.mkdir()
+            clean.update(TEMP=str(temp), TMP=str(temp))
         rc = execute([dest / 'Probe.exe', '--report', report], work, clean, log, 90)
+        if onefile:
+            deadline = time.monotonic() + 10
+            while any(temp.glob('PackGo-*')) and time.monotonic() < deadline:
+                time.sleep(.1)
+            if any(temp.glob('PackGo-*')):
+                raise RuntimeError('extraction directory leaked')
         result = json.loads(report.read_text(encoding='utf-8')) if report.exists() else {}
         if rc or result != expected:
             raise RuntimeError('application exit %s: %s' % (rc, result))
@@ -80,11 +94,14 @@ def main():
     parser.add_argument('--version', nargs='+', choices=VERSIONS, default=VERSIONS)
     parser.add_argument('--apps', nargs='+', choices=ALL + ['frameworks'], default=ALL)
     parser.add_argument('--profiles', nargs='+', choices=['full', 'minimal'], default=['full', 'minimal'])
-    parser.add_argument('--out', type=Path, default=ROOT / 'matrix-results/packaged')
+    parser.add_argument('--onefile', action='store_true')
+    parser.add_argument('--out', type=Path)
     parser.add_argument('--require-gui', action='store_true', help='fail on missing Qt packages')
     args = parser.parse_args()
     if not PACKER.is_file():
         parser.error('build first: build.bat x64')
+    if args.out is None:
+        args.out = ROOT / 'matrix-results' / ('onefile' if args.onefile else 'packaged')
     args.out.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, PYTHONUSERBASE=str(ROOT / 'build/gui'), PYTHONUTF8='1')
     paths = dict(discover())
@@ -127,7 +144,7 @@ def main():
                     if app in QT and present == '0':
                         row.update(status='fail' if args.require_gui else 'skip', detail='binding not installed')
                     elif row['status'] != 'skip':
-                        row['cases'] = package(python, app, profile, package_env, log)
+                        row['cases'] = package(python, app, profile, package_env, log, args.onefile)
                         row['status'] = 'pass'
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                     row['detail'] = str(exc)

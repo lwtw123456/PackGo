@@ -124,6 +124,18 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(sys.modules['__main__'].observed,
                          ('__main__', ['-c', self.marker, 'tail']))
 
+    def test_spawn_frozen_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / 'main.py'
+            script.write_text('def target():\n    return 42\n', encoding='utf-8')
+            sys.argv = ['PackGo', str(script), self.marker,
+                        'parent_pid=8', 'pipe_handle=7']
+            with patch('multiprocessing.spawn.spawn_main') as spawn_main:
+                self.assertTrue(entry._run_spawn_child(str(script)))
+                spawn_main.assert_called_once_with(parent_pid=8, pipe_handle=7)
+                self.assertEqual(sys.modules['__main__'].target(), 42)
+            sys.modules.pop('__mp_main__', None)
+
     def test_spawn_handles(self):
         with patch('multiprocessing.spawn.spawn_main') as spawn_main:
             self.assertTrue(self.dispatch(self.marker, 'pipe_handle=7', 'parent_pid=8'))

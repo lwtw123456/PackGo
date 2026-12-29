@@ -22,7 +22,7 @@
 #include "packgo_icon.h"
 
 #ifndef PACKGO_PACK_VERSION
-#define PACKGO_PACK_VERSION "1.2.1"
+#define PACKGO_PACK_VERSION "1.3.0"
 #endif
 
 namespace {
@@ -414,6 +414,9 @@ void print_usage() {
     printf("  --single-instance      allow only one running instance of the exe\n");
     printf("                         (later launches exit immediately)\n");
     printf("  --force                overwrite an existing output folder\n");
+    printf("  --onefile              pack core into a compressed archive appended\n");
+    printf("                         to the exe; extracts to a temp folder on\n");
+    printf("                         startup and deletes it on exit\n");
     printf("  --strip                remove metadata, tests, dev folders, PDB\n");
     printf("                         symbols, import libraries and C headers\n");
     printf("  --pyqt5-minimal        copy only the PyQt5/Qt5 files imports need\n");

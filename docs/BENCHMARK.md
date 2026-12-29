@@ -9,9 +9,26 @@
 | [Umi-OCR](https://github.com/hiroi-sora/Umi-OCR/tree/83173efc4f4453b41223ea96d63d44534bf0505c/UmiOCR-data) | `UmiOCR-data/main.py`，附带 `qt_res,i18n,about.json,py_src` | 检查主 QML、日志模块和元数据存在，并确认该进程显示 `Umi-OCR v2.1.5` 主窗口 |
 | [LabelImg 1.8.6](https://pypi.org/project/labelImg/1.8.6/) | `labelImg.labelImg:main` | 确认该进程显示标注主窗口 |
 | [img2pdf 0.6.1](https://pypi.org/project/img2pdf/0.6.1/) | `img2pdf:main` | 用生成的 exe 将 100×100 PNG 转成 PDF，检查退出码和 PDF 文件头 |
-| [HTTPie 3.2.4](https://pypi.org/project/httpie/3.2.4/) | `httpie.__main__:main` | 离线构建 GET 请求，检查退出码和请求行，不发网络请求 |
+| [HTTPie 3.2.4](https://pypi.org/project/httpie/3.2.4/) | `httpie.__main__:main` | 用 `--offline` 构建 GET 请求，检查退出码和请求行；在临时 `HTTPIE_CONFIG_DIR` 中设置 `disable_update_warnings: true`，避免后台更新检查 |
 
 后三者用薄入口调用发行包声明的入口函数。LabelImg 入口在所有配置中显式导入 `PyQt5.QtCore`、`QtGui` 和 `QtWidgets`，否则静态扫描看不到第三方包内部的 Qt 依赖，会回退为完整包。Umi-OCR 的动态路径会产生静态导入警告，因此显式复制整个 `py_src` 及资源目录。用的是上游应用源码，不是仓库内的 Rapid 发行压缩包，不包含外置 OCR 引擎与模型。两个 GUI 仅验证主窗口可见，间隔一秒再次确认后结束测试进程；没有执行识别、保存标注等完整操作。请在独立的交互式 Windows 会话中运行，先关闭已有的 Umi-OCR 和 LabelImg 实例。
+
+HTTPie 3.2.4 的 `--offline` 不禁止自动检查更新。基准每次使用新配置目录，没有更新缓存，默认会再启动 `fetch_updates --daemon`。在单文件模式下，这会产生第二次解压，并因继承原工作目录而延后首次解压目录的清理。上述配置只用于测试，不改变打包应用或用户配置。旧版未禁用更新的命令耗时与新结果不可直接比较。
+
+## 单文件回归
+
+沿用下方的 x64 构建及依赖环境。在仓库根目录执行（基准进程使用已安装 Pillow、psutil 的 Python 3.10）：
+
+```powershell
+python tools/run_matrix.py --out matrix-results/onefile-unit
+python tools/run_packaged_matrix.py --onefile
+$env:PYTHONUSERBASE = (Resolve-Path build/bench/deps).Path
+py -V:Astral/CPython3.10.22 tools/benchmark_packaging.py --onefile --runs 1
+```
+
+第一条运行已安装解释器的回归测试，含 16 实例同步启动、spawn 复用与文件占用。第二条在各版本上打包运行现有核心、GUI 和框架样例，检查输出仅有一个 EXE、运行报告和解压目录清理；缺失的 Qt 绑定默认跳过，`--require-gui` 可改为失败。第三步的解释器选择器按本机安装调整，基准默认输出至 `matrix-results/onefile-speed`，第 0 轮为预热。
+
+单文件基准的 `seconds` 仍为打包耗时。`window_seconds` 从启动到首次观测到主窗口（约 150 ms 轮询），`cli_seconds` 从启动到命令退出，`cleanup_seconds` 为验证返回后额外等待临时目录消失的时间。`peak_tree_rss` 为约每 50 ms 采样的启动器及其子进程工作集之和的最大值（字节），共享页可能重复计数，短时峰值可能漏采。GUI 只结束测试应用子进程，保留启动器执行清理。跑性能对比时不要并行运行其他矩阵。
 
 ## 方法
 

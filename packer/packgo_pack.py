@@ -6,6 +6,7 @@ import csv
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import glob
+import io
 import json
 import os
 import platform
@@ -1833,25 +1834,31 @@ def resolve_flet_client(env, dist):
         "downloads its client, then pack again" % cache)
 
 
+def _write_flet_zip(source_dir, output, skip_path=None):
+    prefix = "" if os.path.isdir(os.path.join(source_dir, "flet")) else "flet/"
+    skip_abs = os.path.normcase(os.path.abspath(skip_path)) if skip_path else None
+    count = 0
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED,
+                         compresslevel=6) as archive:
+        for root, dirs, files in os.walk(source_dir):
+            dirs[:] = [name for name in dirs if name != "__pycache__"]
+            for name in files:
+                if name in (".last-used", ".extensions"):
+                    continue
+                full = os.path.join(root, name)
+                if skip_abs and os.path.normcase(os.path.abspath(full)) == skip_abs:
+                    continue
+                rel = os.path.relpath(full, source_dir).replace(os.sep, "/")
+                archive.write(full, prefix + rel)
+                count += 1
+    return count
+
+
 def _zip_flet_client(source_dir, target):
     tmp = target + ".tmp"
     ensure_dir(os.path.dirname(target))
-    prefix = "" if os.path.isdir(os.path.join(source_dir, "flet")) else "flet/"
-    count = 0
     try:
-        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED,
-                             compresslevel=6) as archive:
-            for root, dirs, files in os.walk(source_dir):
-                dirs[:] = [name for name in dirs if name != "__pycache__"]
-                for name in files:
-                    if name in (".last-used", ".extensions"):
-                        continue
-                    full = os.path.join(root, name)
-                    if os.path.abspath(full) == os.path.abspath(target):
-                        continue
-                    rel = os.path.relpath(full, source_dir).replace(os.sep, "/")
-                    archive.write(full, prefix + rel)
-                    count += 1
+        count = _write_flet_zip(source_dir, tmp, target)
         os.replace(tmp, target)
     finally:
         if os.path.exists(tmp):
@@ -1862,17 +1869,25 @@ def _zip_flet_client(source_dir, target):
     return count
 
 
-def bundle_flet_client(env, data_dir, dist):
+def bundle_flet_client(env, payload, dist):
     artifact = flet_client_artifact()
     source = resolve_flet_client(env, dist)
-    target = os.path.join(data_dir, "site-packages", "flet_desktop",
-                           "app", artifact)
-    ensure_dir(os.path.dirname(target))
-    count = _zip_flet_client(source, target)
+    rel = posixpath.join("site-packages", "flet_desktop", "app", artifact)
+    if isinstance(payload, DirPayload):
+        target = payload.path(rel)
+        ensure_dir(os.path.dirname(target))
+        count = _zip_flet_client(source, target)
+        if artifact.endswith(".zip") and not zipfile.is_zipfile(target):
+            raise ValueError("Flet client archive is invalid: %s" % target)
+    else:
+        buffer = io.BytesIO()
+        count = _write_flet_zip(source, buffer)
+        data = buffer.getvalue()
+        if artifact.endswith(".zip") and not zipfile.is_zipfile(io.BytesIO(data)):
+            raise ValueError("Flet client archive is invalid: %s" % rel)
+        payload.add_bytes(rel, data)
     log("  + flet-client: zipped %d files from %s" % (count, source))
-    if artifact.endswith(".zip") and not zipfile.is_zipfile(target):
-        raise ValueError("Flet client archive is invalid: %s" % target)
-    return target
+    return rel
 
 
 def log(message=""):
@@ -2374,11 +2389,24 @@ def copy_tree(src, dst, skip_top=None, skip_any=None, skip_file=None):
     copy_batch(_tree_files(src, dst, skip_top, skip_any, skip_file))
 
 
-def _tree_files(src, dst, skip_top, skip_any, skip_file):
-    skip_top = skip_top or set()
-    skip_any = skip_any or {"__pycache__"}
+def copy_tree_payload(payload, src, dst, skip_top=None, skip_any=None,
+                      skip_file=None):
     if not os.path.isdir(src):
         return
+    dst = dst.replace("\\", "/").strip("/")
+    payload.add_batch(
+        (full, posixpath.join(dst, rel) if dst else rel)
+        for full, rel in _tree_entries(src, skip_top, skip_any, skip_file))
+
+
+def _tree_files(src, dst, skip_top, skip_any, skip_file):
+    for full, rel in _tree_entries(src, skip_top, skip_any, skip_file):
+        yield full, os.path.join(dst, *rel.split("/"))
+
+
+def _tree_entries(src, skip_top, skip_any, skip_file):
+    skip_top = skip_top or set()
+    skip_any = skip_any or {"__pycache__"}
     for root, dirs, files in os.walk(src):
         rel = os.path.relpath(root, src)
         depth = 0 if rel == "." else rel.count(os.sep) + 1
@@ -2389,16 +2417,19 @@ def _tree_files(src, dst, skip_top, skip_any, skip_file):
                 continue
             if skip_file and skip_file(name):
                 continue
-            yield os.path.join(root, name), os.path.join(dst, rel, name)
+            sub = name if rel == "." else posixpath.join(
+                rel.replace(os.sep, "/"), name)
+            yield os.path.join(root, name), sub
 
 
-def build_stdlib_zip(env, runtime_dir):
+def _build_stdlib_zip_data(env):
     lib = os.path.join(env.prefix, "Lib")
     archive_name = "python%s.zip" % env.version_tag
-    archive = os.path.join(runtime_dir, archive_name)
     count = 0
     try:
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as bundle:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED,
+                             compresslevel=6) as bundle:
             for root, dirs, files in os.walk(lib):
                 rel = os.path.relpath(root, lib)
                 depth = 0 if rel == "." else rel.count(os.sep) + 1
@@ -2413,8 +2444,17 @@ def build_stdlib_zip(env, runtime_dir):
                     count += 1
     except OSError:
         return None
+    return archive_name, buffer.getvalue(), count
+
+
+def build_stdlib_zip(env, payload):
+    packed = _build_stdlib_zip_data(env)
+    if packed is None:
+        return None
+    archive_name, data, count = packed
+    payload.add_bytes(".runtime/" + archive_name, data)
     log("  + %s (%d files, %.1f MB)" % (archive_name, count,
-                                        os.path.getsize(archive) / 1048576.0))
+                                        len(data) / 1048576.0))
     return archive_name
 
 
@@ -2598,47 +2638,48 @@ def build_runtime_plan(env, roots):
     return plan, []
 
 
-def copy_runtime(env, runtime_dir, need_tk, runtime_plan=None):
-    ensure_dir(runtime_dir)
-    ensure_dir(os.path.join(runtime_dir, "DLLs"))
+def copy_runtime(env, payload, need_tk, runtime_plan=None):
+    payload.ensure_dir(".runtime")
+    payload.ensure_dir(".runtime/DLLs")
     if runtime_plan is None:
+        batch = []
         for name in sorted(os.listdir(env.prefix)):
             lower = name.lower()
             if lower in ("python.exe", "pythonw.exe") or lower.endswith(".dll"):
                 source = os.path.join(env.prefix, name)
                 if os.path.isfile(source):
-                    copy_file(source, os.path.join(runtime_dir, name))
-        copy_tree(os.path.join(env.prefix, "DLLs"), os.path.join(runtime_dir, "DLLs"))
+                    batch.append((source, ".runtime/" + name))
+        payload.add_batch(batch)
+        copy_tree_payload(payload, os.path.join(env.prefix, "DLLs"),
+                          ".runtime/DLLs")
     else:
         log("  + runtime DLL closure (%d files)" % len(runtime_plan["files"]))
-        copy_batch((path, os.path.join(runtime_dir, *rel.split('/')))
-                   for path, rel in sorted(runtime_plan['files'].items()))
-    stdlib_zip = build_stdlib_zip(env, runtime_dir)
+        payload.add_batch((path, ".runtime/" + rel)
+                          for path, rel in sorted(runtime_plan['files'].items()))
+    stdlib_zip = build_stdlib_zip(env, payload)
     tcl = os.path.join(env.prefix, "tcl")
     need_tcl = need_tk or bool(runtime_plan and runtime_plan.get("tcl"))
     if need_tcl and os.path.isdir(tcl):
-        copy_tree(tcl, os.path.join(runtime_dir, "tcl"))
-    pth = os.path.join(runtime_dir, "python%s._pth" % env.version_tag)
+        copy_tree_payload(payload, tcl, ".runtime/tcl")
+    pth = ".runtime/python%s._pth" % env.version_tag
     lines = [stdlib_zip or "Lib", "DLLs", "..", "..\\site-packages", "..\\Scripts"]
-    while True:
-        try:
-            with open(pth, "w", encoding="utf-8", newline="\r\n") as handle:
-                handle.write("\n".join(lines) + "\n")
-            break
-        except OSError:
-            break
+    content = ("\n".join(lines) + "\n").replace("\n", "\r\n").encode("utf-8")
+    try:
+        payload.add_bytes(pth, content)
+    except OSError:
+        if not isinstance(payload, DirPayload):
+            raise
 
 
-def copy_business(env, data_dir, source):
+def copy_business(env, payload, source):
     rel = os.path.relpath(source, env.script_dir)
     if rel.startswith(".."):
         log("  ! business module outside the script folder: %s" % source)
         return False
-    dst = os.path.join(data_dir, rel)
     if os.path.isdir(source):
-        copy_tree(source, dst)
+        copy_tree_payload(payload, source, rel)
     else:
-        copy_file(source, dst)
+        payload.add_file(source, rel.replace(os.sep, "/"))
     return True
 
 
@@ -2722,23 +2763,23 @@ def asset_python_sources(env, specs, output_dir):
     return sources
 
 
-def copy_assets(env, data_dir, specs, output_dir):
+def copy_assets(env, payload, specs, output_dir):
     plans, errors = plan_assets(env, specs, output_dir)
     if errors:
         return errors
 
     for full, rel in plans:
-        dst = os.path.join(data_dir, rel)
+        rel = rel.replace(os.sep, "/")
         if os.path.isdir(full):
-            copy_tree(full, dst)
+            copy_tree_payload(payload, full, rel)
         else:
-            copy_file(full, dst)
+            payload.add_file(full, rel)
     if plans:
         log("  + assets: %d path(s)" % len(plans))
     return []
 
 
-def copy_dist(env, data_dir, dist, strip=False, pyqt5_plan=None,
+def copy_dist(env, payload, dist, strip=False, pyqt5_plan=None,
               pyside2_plan=None, pyside6_plan=None, pyqt6_plan=None,
               nicegui_plan=None, opencv_plan=None, onnxruntime_plan=None,
               scipy_plan=None, pywin32_plan=None,
@@ -2746,8 +2787,6 @@ def copy_dist(env, data_dir, dist, strip=False, pyqt5_plan=None,
     if dist.copied:
         return
     dist.copied = True
-    site_out = os.path.join(data_dir, "site-packages")
-    scripts_out = os.path.join(data_dir, "Scripts")
     stripped = 0
     minimal2 = bool(pyside2_plan and not pyside2_plan.get("full")
                     and is_pyside2_dist(dist))
@@ -2829,15 +2868,15 @@ def copy_dist(env, data_dir, dist, strip=False, pyqt5_plan=None,
             if rel.startswith("../Scripts/") or rel.startswith("Scripts/"):
                 if not scripts:
                     continue
-                dest = os.path.join(scripts_out, posixpath.basename(rel))
+                dest = posixpath.join("Scripts", posixpath.basename(rel))
             elif rel.startswith(".."):
                 continue
             else:
-                dest = os.path.join(site_out, *rel.split("/"))
+                dest = posixpath.join("site-packages", *rel.split("/"))
             parent, filename = os.path.split(source)
             if os.path.normcase(filename) in env._directory(parent)[0]:
                 batch.append((source, dest))
-        copy_batch(batch)
+        payload.add_batch(batch)
     else:
         if strip:
             skip_dirs = STRIP_TEST_DIRS | STRIP_DEV_DIRS | {"__pycache__"}
@@ -2848,10 +2887,12 @@ def copy_dist(env, data_dir, dist, strip=False, pyqt5_plan=None,
         for top in sorted(dist.top_level):
             source = os.path.join(dist.site_root, top)
             if os.path.isdir(source):
-                copy_tree(source, os.path.join(site_out, top),
-                          skip_any=skip_dirs, skip_file=skip_file)
+                copy_tree_payload(payload, source,
+                                  posixpath.join("site-packages", top),
+                                  skip_any=skip_dirs, skip_file=skip_file)
             elif os.path.isfile(source + ".py"):
-                copy_file(source + ".py", os.path.join(site_out, top + ".py"))
+                payload.add_file(source + ".py",
+                                 posixpath.join("site-packages", top + ".py"))
     if stripped:
         suffix = " (%s %d files)" % (
             "minimal" if (minimal2 or minimal5 or minimal6 or minimal6p
@@ -2864,7 +2905,7 @@ def copy_dist(env, data_dir, dist, strip=False, pyqt5_plan=None,
     log("  + dist %s %s%s" % (dist.name, dist.version, suffix))
 
 
-def copy_dist_closure(env, data_dir, dist, strip=False, scripts=False):
+def copy_dist_closure(env, payload, dist, strip=False, scripts=False):
     queue = [dist]
     seen = set()
     copied = []
@@ -2875,7 +2916,7 @@ def copy_dist_closure(env, data_dir, dist, strip=False, scripts=False):
             continue
         seen.add(key)
         if not item.copied:
-            copy_dist(env, data_dir, item, strip=strip, scripts=scripts)
+            copy_dist(env, payload, item, strip=strip, scripts=scripts)
             copied.append(item.name)
         for requirement in item.requires:
             other = env.by_name.get(norm_dist(requirement))
@@ -2913,11 +2954,12 @@ def entry_point_names(dist):
     return names
 
 
-def collect(env, data_dir, main_script, errors, dry_run=False,
+def collect(env, payload, main_script, errors, dry_run=False,
             strip=False, pyqt5_minimal=False, pyside2_minimal=False,
             pyside6_minimal=False, pyqt6_minimal=False, nicegui_minimal=False,
             opencv_minimal=False, onnxruntime_minimal=False,
-            scipy_minimal=False, pywin32_minimal=False, scripts=False):
+            scipy_minimal=False, pywin32_minimal=False, scripts=False,
+            output_dir=None):
     business_queue = []
     dist_queue = []
     seen_business = set()
@@ -2991,7 +3033,7 @@ def collect(env, data_dir, main_script, errors, dry_run=False,
     while business_queue:
         dotted, source = business_queue.pop(0)
         if not dry_run:
-            if not copy_business(env, data_dir, source):
+            if not copy_business(env, payload, source):
                 continue
         if os.path.isdir(source):
             for full, rel in iter_py(source):
@@ -3030,7 +3072,7 @@ def collect(env, data_dir, main_script, errors, dry_run=False,
             elif pywin32_minimal and is_pywin32_dist(dist):
                 deferred_pywin32.append(dist)
             else:
-                copy_dist(env, data_dir, dist, strip=strip, scripts=scripts)
+                copy_dist(env, payload, dist, strip=strip, scripts=scripts)
         for req in dist.requires:
             other = env.by_name.get(norm_dist(req))
             if other is None:
@@ -3056,74 +3098,357 @@ def collect(env, data_dir, main_script, errors, dry_run=False,
                         source = os.path.join(scripts_root, name_ + suffix)
                         if os.path.isfile(source) and source not in copied_scripts:
                             copied_scripts.add(source)
-                            copy_file(source, os.path.join(data_dir, "Scripts", os.path.basename(source)))
+                            payload.add_file(
+                                source, posixpath.join("Scripts", os.path.basename(source)))
 
     if not dry_run and deferred_pyqt5:
         plan = build_pyqt5_plan(env, used_pyqt5) if pyqt5_minimal else None
         for dist in deferred_pyqt5:
-            copy_dist(env, data_dir, dist, strip=strip, pyqt5_plan=plan,
+            copy_dist(env, payload, dist, strip=strip, pyqt5_plan=plan,
                       scripts=scripts)
 
     if not dry_run and deferred_pyside2:
         plan = (build_pyside2_plan(env, used_pyside2)
                 if pyside2_minimal else None)
         for dist in deferred_pyside2:
-            copy_dist(env, data_dir, dist, strip=strip, pyside2_plan=plan,
+            copy_dist(env, payload, dist, strip=strip, pyside2_plan=plan,
                       scripts=scripts)
 
     if not dry_run and deferred_pyside6:
         plan = (build_pyside6_plan(env, used_pyside6)
                 if pyside6_minimal else None)
         for dist in deferred_pyside6:
-            copy_dist(env, data_dir, dist, strip=strip, pyside6_plan=plan,
+            copy_dist(env, payload, dist, strip=strip, pyside6_plan=plan,
                       scripts=scripts)
 
     if not dry_run and deferred_pyqt6:
         plan = (build_pyqt6_plan(env, used_pyqt6)
                 if pyqt6_minimal else None)
         for dist in deferred_pyqt6:
-            copy_dist(env, data_dir, dist, strip=strip, pyqt6_plan=plan,
+            copy_dist(env, payload, dist, strip=strip, pyqt6_plan=plan,
                       scripts=scripts)
 
     if not dry_run and deferred_nicegui:
         plan = build_nicegui_plan(env) if nicegui_minimal else None
         for dist in deferred_nicegui:
-            copy_dist(env, data_dir, dist, strip=strip, nicegui_plan=plan,
+            copy_dist(env, payload, dist, strip=strip, nicegui_plan=plan,
                       scripts=scripts)
 
     features = None
     if not dry_run and (deferred_opencv or deferred_onnxruntime):
-        features = scan_business_features(env, data_dir)
+        features = scan_business_features(env, output_dir)
 
     if not dry_run and deferred_opencv:
         plan = build_opencv_plan(env, features) if opencv_minimal else None
         for dist in deferred_opencv:
-            copy_dist(env, data_dir, dist, strip=strip, opencv_plan=plan,
+            copy_dist(env, payload, dist, strip=strip, opencv_plan=plan,
                       scripts=scripts)
 
     if not dry_run and deferred_onnxruntime:
         plan = (build_onnxruntime_plan(env, features)
                 if onnxruntime_minimal else None)
         for dist in deferred_onnxruntime:
-            copy_dist(env, data_dir, dist, strip=strip,
+            copy_dist(env, payload, dist, strip=strip,
                       onnxruntime_plan=plan, scripts=scripts)
 
     if not dry_run and deferred_scipy:
         plan = build_scipy_plan(env, used_scipy) if scipy_minimal else None
         for dist in deferred_scipy:
-            copy_dist(env, data_dir, dist, strip=strip, scipy_plan=plan,
+            copy_dist(env, payload, dist, strip=strip, scipy_plan=plan,
                       scripts=scripts)
 
     if not dry_run and deferred_pywin32:
         plan = build_pywin32_plan(env, used_pywin32) if pywin32_minimal else None
         for dist in deferred_pywin32:
-            copy_dist(env, data_dir, dist, strip=strip, pywin32_plan=plan,
+            copy_dist(env, payload, dist, strip=strip, pywin32_plan=plan,
                       scripts=scripts)
 
     if dry_run:
         env.planned_dists = set(seen_dists)
 
     return warnings
+
+
+ONEFILE_MAGIC = b"PGONE001"
+ONEFILE_VERSION = 1
+ONEFILE_ALGORITHM_XPRESS_HUFF = 4
+ONEFILE_FOOTER = struct.Struct("<8sIIQQQII")
+ONEFILE_ENTRY = struct.Struct("<IBBHQQ")
+
+
+class _OnefileCodec:
+    def __init__(self):
+        self.handle = None
+        self.enabled = False
+        self.algorithm = 0
+        self._compress = None
+        self._close = None
+        self._ctypes = None
+        if os.name != "nt":
+            return
+        import ctypes
+        from ctypes import wintypes
+        try:
+            dll = ctypes.WinDLL("cabinet", use_last_error=True)
+        except OSError as exc:
+            raise RuntimeError("cannot load Windows compression API: %s" % exc)
+        create = dll.CreateCompressor
+        create.argtypes = [wintypes.DWORD, ctypes.c_void_p,
+                           ctypes.POINTER(wintypes.HANDLE)]
+        create.restype = wintypes.BOOL
+        compress = dll.Compress
+        compress.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t,
+                             ctypes.c_void_p, ctypes.c_size_t,
+                             ctypes.POINTER(ctypes.c_size_t)]
+        compress.restype = wintypes.BOOL
+        close = dll.CloseCompressor
+        close.argtypes = [wintypes.HANDLE]
+        close.restype = wintypes.BOOL
+        handle = wintypes.HANDLE()
+        if not create(ONEFILE_ALGORITHM_XPRESS_HUFF, None, ctypes.byref(handle)):
+            raise RuntimeError("cannot create onefile compressor (error %d)" %
+                               ctypes.get_last_error())
+        self.handle = handle
+        self.enabled = True
+        self.algorithm = ONEFILE_ALGORITHM_XPRESS_HUFF
+        self._compress = compress
+        self._close = close
+        self._ctypes = ctypes
+
+    def compress(self, data):
+        if not self.enabled or not data:
+            return data, False
+        ctypes = self._ctypes
+        capacity = len(data) + len(data) // 8 + 65536
+        for _ in range(8):
+            out = ctypes.create_string_buffer(capacity)
+            size = ctypes.c_size_t(0)
+            ok = self._compress(self.handle, ctypes.c_char_p(data), len(data),
+                                out, capacity, ctypes.byref(size))
+            if ok:
+                if size.value < len(data):
+                    return out.raw[:size.value], True
+                return data, False
+            error = ctypes.get_last_error()
+            if error == 122:
+                capacity *= 2
+                continue
+            raise RuntimeError("onefile compression failed (error %d)" % error)
+        raise RuntimeError("onefile compression failed (buffer too small)")
+
+    def close(self):
+        if self.handle is not None and self._close is not None:
+            self._close(self.handle)
+        self.handle = None
+
+
+def _payload_rel(rel):
+    rel = (rel or "").replace("\\", "/")
+    parts = []
+    for part in rel.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise ValueError("invalid payload path: %s" % rel)
+        if ":" in part:
+            raise ValueError("invalid payload path: %s" % rel)
+        parts.append(part)
+    return "/".join(parts)
+
+
+class DirPayload:
+    def __init__(self, root):
+        self.root = root
+
+    def path(self, rel):
+        norm = _payload_rel(rel)
+        if not norm:
+            return self.root
+        return os.path.join(self.root, *norm.split("/"))
+
+    def ensure_dir(self, rel):
+        ensure_dir(self.path(rel))
+
+    def add_file(self, src, rel):
+        copy_file(src, self.path(rel))
+
+    def add_batch(self, pairs):
+        copy_batch((src, self.path(rel)) for src, rel in pairs)
+
+    def add_bytes(self, rel, data):
+        target = self.path(rel)
+        ensure_dir(os.path.dirname(target))
+        with open(target, "wb") as handle:
+            handle.write(data)
+
+    def finish(self):
+        return None
+
+    def close(self):
+        pass
+
+
+class _OnefileStream:
+    def __init__(self, exe_path, root_name):
+        self.root_name = _payload_rel(root_name)
+        if not self.root_name:
+            raise ValueError("invalid onefile root name")
+        self.archive_offset = os.path.getsize(exe_path)
+        self.codec = _OnefileCodec()
+        self.out = None
+        self._dirs = set()
+        self._closed = False
+        self._finished = False
+        self._stats = None
+        self.entries = 0
+        self.files = 0
+        self.uncompressed = 0
+        self.archive_size = 0
+        try:
+            self.out = open(exe_path, "ab")
+            self.ensure_dir("")
+        except Exception:
+            self.close()
+            raise
+
+    def _archive_path(self, rel):
+        return self.root_name if not rel else self.root_name + "/" + rel
+
+    def _write_dir(self, rel):
+        archive_path = self._archive_path(rel)
+        raw_path = archive_path.encode("utf-8")
+        if not raw_path or len(raw_path) > 32767:
+            raise RuntimeError("invalid onefile entry path: %s" % archive_path)
+        self.out.write(ONEFILE_ENTRY.pack(len(raw_path), 1, 0, 0, 0, 0))
+        self.out.write(raw_path)
+        self.entries += 1
+
+    def ensure_dir(self, rel):
+        rel = _payload_rel(rel)
+        if not rel:
+            if self.root_name not in self._dirs:
+                self._write_dir("")
+                self._dirs.add(self.root_name)
+            return
+        parts = rel.split("/")
+        current = []
+        for part in parts:
+            current.append(part)
+            key = "/".join(current)
+            archive_key = self._archive_path(key)
+            if archive_key not in self._dirs:
+                self._write_dir(key)
+                self._dirs.add(archive_key)
+
+    def add_bytes(self, rel, content):
+        if self._closed:
+            raise RuntimeError("onefile archive is closed")
+        rel = _payload_rel(rel)
+        if not rel:
+            raise ValueError("invalid onefile entry path")
+        parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        self.ensure_dir(parent)
+        raw_path = self._archive_path(rel).encode("utf-8")
+        if not raw_path or len(raw_path) > 32767:
+            raise RuntimeError("invalid onefile entry path: %s" % rel)
+        original_size = len(content)
+        stored, compressed = self.codec.compress(content)
+        if not compressed:
+            stored = content
+        self.out.write(ONEFILE_ENTRY.pack(len(raw_path), 0,
+                                          1 if compressed else 0, 0,
+                                          original_size, len(stored)))
+        self.out.write(raw_path)
+        self.out.write(stored)
+        self.entries += 1
+        self.files += 1
+        self.uncompressed += original_size
+
+    def add_file(self, src, rel):
+        with open(src, "rb") as handle:
+            content = handle.read()
+        self.add_bytes(rel, content)
+
+    def finish(self):
+        if self._closed:
+            if self._finished:
+                return dict(self._stats)
+            raise RuntimeError("onefile archive is closed")
+        try:
+            self.archive_size = self.out.tell() - self.archive_offset
+            self.out.write(ONEFILE_FOOTER.pack(
+                ONEFILE_MAGIC, ONEFILE_VERSION, self.codec.algorithm,
+                self.archive_offset, self.archive_size, self.uncompressed,
+                self.entries, 0))
+        finally:
+            self.close()
+        self._finished = True
+        self._stats = {
+            "entries": self.entries,
+            "files": self.files,
+            "uncompressed": self.uncompressed,
+            "archive_offset": self.archive_offset,
+            "archive_size": self.archive_size,
+            "exe_size": self.archive_offset + self.archive_size + ONEFILE_FOOTER.size,
+        }
+        return dict(self._stats)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.out is not None:
+                self.out.close()
+        finally:
+            self.codec.close()
+
+
+class OnefilePayload:
+    def __init__(self, exe_path):
+        self.stream = _OnefileStream(exe_path, "core")
+
+    def ensure_dir(self, rel):
+        self.stream.ensure_dir(rel)
+
+    def add_file(self, src, rel):
+        self.stream.add_file(src, rel)
+
+    def add_batch(self, pairs):
+        unique = {}
+        for src, rel in pairs:
+            unique[os.path.normcase(_payload_rel(rel))] = (src, rel)
+        for src, rel in unique.values():
+            self.stream.add_file(src, rel)
+
+    def add_bytes(self, rel, content):
+        self.stream.add_bytes(rel, content)
+
+    def finish(self):
+        return self.stream.finish()
+
+    def close(self):
+        self.stream.close()
+
+
+def write_onefile_bundle(exe_path, data_dir):
+    data_dir = os.path.normpath(data_dir)
+    stream = _OnefileStream(exe_path, os.path.basename(data_dir))
+    try:
+        for current, dirs, names in os.walk(data_dir):
+            dirs.sort()
+            names.sort()
+            for name in dirs:
+                full = os.path.join(current, name)
+                stream.ensure_dir(
+                    os.path.relpath(full, data_dir).replace(os.sep, "/"))
+            for name in names:
+                full = os.path.join(current, name)
+                stream.add_file(
+                    full, os.path.relpath(full, data_dir).replace(os.sep, "/"))
+        return stream.finish()
+    finally:
+        stream.close()
 
 
 def main(argv=None):
@@ -3144,6 +3469,10 @@ def main(argv=None):
                              ".bmp, .tga or .gif); no icon when omitted")
     parser.add_argument("--force", action="store_true",
                         help="overwrite an existing output folder")
+    parser.add_argument("--onefile", action="store_true",
+                        help="pack core into a compressed archive appended to "
+                             "the exe; extracts to a temp folder at startup "
+                             "and deletes it on exit")
     parser.add_argument("--strip", action="store_true",
                         help="drop .dist-info, test/dev folders, PDB symbols, "
                              "import libraries and C headers")
@@ -3225,12 +3554,6 @@ def main(argv=None):
             log("error: output already exists: %s (use --force)" % out_dir)
             return 2
         shutil.rmtree(out_dir)
-    data_dir = os.path.join(out_dir, "core")
-    ensure_dir(data_dir)
-    if args.scripts:
-        ensure_dir(os.path.join(data_dir, "Scripts"))
-    ensure_dir(os.path.join(data_dir, "site-packages"))
-
     site_dirs = []
     candidates = list(site.getsitepackages()) + [site.getusersitepackages()]
     for path in candidates:
@@ -3243,6 +3566,7 @@ def main(argv=None):
     log("output  : %s" % out_dir)
     log("site    : %s" % ", ".join(site_dirs))
     log("scripts : %s" % ("yes" if args.scripts else "no (use --scripts to include entry points)"))
+    log("onefile : %s" % ("yes" if args.onefile else "no"))
 
     need_tk = False
     try:
@@ -3257,17 +3581,17 @@ def main(argv=None):
 
     log("- check dependencies")
     errors = []
-    warnings = collect(env, data_dir, script, errors, dry_run=True,
-                       strip=args.strip, pyqt5_minimal=args.pyqt5_minimal,
-                       pyside2_minimal=args.pyside2_minimal,
-                       pyside6_minimal=args.pyside6_minimal,
-                       pyqt6_minimal=args.pyqt6_minimal,
-                       nicegui_minimal=args.nicegui_minimal,
-                       opencv_minimal=args.opencv_minimal,
-                       onnxruntime_minimal=args.onnxruntime_minimal,
-                       scipy_minimal=args.scipy_minimal,
-                       pywin32_minimal=args.pywin32_minimal,
-                       scripts=args.scripts)
+    collect(env, None, script, errors, dry_run=True,
+            strip=args.strip, pyqt5_minimal=args.pyqt5_minimal,
+            pyside2_minimal=args.pyside2_minimal,
+            pyside6_minimal=args.pyside6_minimal,
+            pyqt6_minimal=args.pyqt6_minimal,
+            nicegui_minimal=args.nicegui_minimal,
+            opencv_minimal=args.opencv_minimal,
+            onnxruntime_minimal=args.onnxruntime_minimal,
+            scipy_minimal=args.scipy_minimal,
+            pywin32_minimal=args.pywin32_minimal,
+            scripts=args.scripts, output_dir=out_dir)
     if errors:
         for item in errors:
             log("  ! " + item)
@@ -3275,97 +3599,150 @@ def main(argv=None):
             out_dir, 3, "dependency check failed; install the packages for "
                         "this interpreter or pass --python <python.exe>")
 
-    log("- runtime")
-    runtime_plan = None
-    if args.runtime_dlls is not None:
-        extra = args.runtime_dlls or ""
-        if '-tkinter' in split_runtime_spec(extra) and (need_tk or any(
-                os.path.basename(item).lower() == '_tkinter.pyd' for item in split_runtime_spec(extra))):
-            return discard_output(out_dir, 2, 'cannot exclude explicitly requested tkinter')
-        roots, runtime_errors = discover_runtime_roots(
-            env, script, extra, asset_python_sources(env, args.assets, out_dir))
-        if runtime_errors:
-            for item in runtime_errors:
-                log("  ! " + item)
-            return discard_output(out_dir, 2, "runtime module discovery failed")
-        names = ", ".join(sorted(os.path.basename(p) for p in roots)) or "(core only)"
-        log("  + runtime modules: " + names)
-        runtime_plan, plan_errors = build_runtime_plan(env, roots)
-        if plan_errors:
-            for item in plan_errors:
-                log("  ! " + item)
-            return discard_output(out_dir, 2, "runtime DLL closure failed")
-    copy_runtime(env, os.path.join(data_dir, ".runtime"), need_tk,
-                 runtime_plan=runtime_plan)
+    payload = None
+    onefile_stats = None
+    data_dir = None if args.onefile else os.path.join(out_dir, "core")
+    exe_path = os.path.join(out_dir, name + ".exe")
 
-    log("- business + third-party")
-    errors = []
-    warnings = collect(env, data_dir, script, errors,
-                       strip=args.strip, pyqt5_minimal=args.pyqt5_minimal,
-                       pyside2_minimal=args.pyside2_minimal,
-                       pyside6_minimal=args.pyside6_minimal,
-                       pyqt6_minimal=args.pyqt6_minimal,
-                       nicegui_minimal=args.nicegui_minimal,
-                       opencv_minimal=args.opencv_minimal,
-                       onnxruntime_minimal=args.onnxruntime_minimal,
-                       scipy_minimal=args.scipy_minimal,
-                       pywin32_minimal=args.pywin32_minimal,
-                       scripts=args.scripts)
+    def abort(code, message):
+        if payload is not None:
+            payload.close()
+        return discard_output(out_dir, code, message)
 
-    flet_dist = env.by_name.get("flet")
-    flet_desktop = env.by_name.get("flet-desktop")
-    if (flet_dist is not None and flet_dist.copied
-            and flet_desktop is not None and not flet_desktop.copied):
-        copied = copy_dist_closure(env, data_dir, flet_desktop,
-                                   strip=args.strip, scripts=args.scripts)
-        if copied:
-            log("  + flet desktop support: %s" % ", ".join(copied))
+    def prepare_launcher():
+        ensure_dir(out_dir)
+        copy_file(launcher, exe_path)
+        try:
+            _apply_icon(exe_path, icon_path, helper)
+            if icon_path is not None:
+                log("  + icon: %s" % icon_path)
+            if args.require_admin:
+                _set_marker(exe_path, helper, "require-admin")
+                log("  + require-admin: enabled")
+            if args.single_instance:
+                _set_marker(exe_path, helper, "single-instance")
+                log("  + single-instance: enabled")
+        except (OSError, ValueError, RuntimeError) as exc:
+            log("  ! " + str(exc))
+            return False
+        return True
 
-    if args.flet_client:
-        if flet_desktop is None:
-            log("  ! --flet-client: flet-desktop is not installed for this interpreter")
-            return discard_output(
-                out_dir, 3, "Flet desktop package is missing; install flet[desktop]")
-        if not flet_desktop.copied:
-            copied = copy_dist_closure(env, data_dir, flet_desktop,
+    try:
+        if args.onefile:
+            log("- launcher")
+            if not prepare_launcher():
+                return abort(2, "launcher update failed")
+            payload = OnefilePayload(exe_path)
+            payload.ensure_dir("")
+            payload.ensure_dir("site-packages")
+            if args.scripts:
+                payload.ensure_dir("Scripts")
+
+        log("- runtime")
+        runtime_plan = None
+        if args.runtime_dlls is not None:
+            extra = args.runtime_dlls or ""
+            if '-tkinter' in split_runtime_spec(extra) and (need_tk or any(
+                    os.path.basename(item).lower() == '_tkinter.pyd' for item in split_runtime_spec(extra))):
+                return abort(2, 'cannot exclude explicitly requested tkinter')
+            roots, runtime_errors = discover_runtime_roots(
+                env, script, extra, asset_python_sources(env, args.assets, out_dir))
+            if runtime_errors:
+                for item in runtime_errors:
+                    log("  ! " + item)
+                return abort(2, "runtime module discovery failed")
+            names = ", ".join(sorted(os.path.basename(p) for p in roots)) or "(core only)"
+            log("  + runtime modules: " + names)
+            runtime_plan, plan_errors = build_runtime_plan(env, roots)
+            if plan_errors:
+                for item in plan_errors:
+                    log("  ! " + item)
+                return abort(2, "runtime DLL closure failed")
+        if not args.onefile:
+            ensure_dir(data_dir)
+            if args.scripts:
+                ensure_dir(os.path.join(data_dir, "Scripts"))
+            ensure_dir(os.path.join(data_dir, "site-packages"))
+            payload = DirPayload(data_dir)
+        copy_runtime(env, payload, need_tk, runtime_plan=runtime_plan)
+
+        log("- business + third-party")
+        errors = []
+        warnings = collect(env, payload, script, errors,
+                           strip=args.strip, pyqt5_minimal=args.pyqt5_minimal,
+                           pyside2_minimal=args.pyside2_minimal,
+                           pyside6_minimal=args.pyside6_minimal,
+                           pyqt6_minimal=args.pyqt6_minimal,
+                           nicegui_minimal=args.nicegui_minimal,
+                           opencv_minimal=args.opencv_minimal,
+                           onnxruntime_minimal=args.onnxruntime_minimal,
+                           scipy_minimal=args.scipy_minimal,
+                           pywin32_minimal=args.pywin32_minimal,
+                           scripts=args.scripts, output_dir=out_dir)
+
+        flet_dist = env.by_name.get("flet")
+        flet_desktop = env.by_name.get("flet-desktop")
+        if (flet_dist is not None and flet_dist.copied
+                and flet_desktop is not None and not flet_desktop.copied):
+            copied = copy_dist_closure(env, payload, flet_desktop,
                                        strip=args.strip, scripts=args.scripts)
             if copied:
                 log("  + flet desktop support: %s" % ", ".join(copied))
-        try:
-            bundle_flet_client(env, data_dir, flet_desktop)
-        except (OSError, ValueError, zipfile.BadZipFile) as exc:
-            log("  ! " + str(exc))
-            return discard_output(out_dir, 2, "Flet client bundle failed")
 
-    log("- assets")
-    asset_errors = copy_assets(env, data_dir, args.assets, out_dir)
-    if asset_errors:
-        for item in asset_errors:
-            log("  ! " + item)
-        return discard_output(out_dir, 2, "asset copy failed")
+        if args.flet_client:
+            if flet_desktop is None:
+                log("  ! --flet-client: flet-desktop is not installed for this interpreter")
+                return abort(
+                    3, "Flet desktop package is missing; install flet[desktop]")
+            if not flet_desktop.copied:
+                copied = copy_dist_closure(env, payload, flet_desktop,
+                                           strip=args.strip, scripts=args.scripts)
+                if copied:
+                    log("  + flet desktop support: %s" % ", ".join(copied))
+            try:
+                bundle_flet_client(env, payload, flet_desktop)
+            except (OSError, ValueError, zipfile.BadZipFile) as exc:
+                log("  ! " + str(exc))
+                return abort(2, "Flet client bundle failed")
 
-    log("- entry script")
-    copy_file(script, os.path.join(data_dir, "main.py"))
+        log("- assets")
+        asset_errors = copy_assets(env, payload, args.assets, out_dir)
+        if asset_errors:
+            for item in asset_errors:
+                log("  ! " + item)
+            return abort(2, "asset copy failed")
 
-    log("- launcher")
-    exe_path = os.path.join(out_dir, name + ".exe")
-    copy_file(launcher, exe_path)
-    try:
-        _apply_icon(exe_path, icon_path, helper)
-        if icon_path is not None:
-            log("  + icon: %s" % icon_path)
-        if args.require_admin:
-            _set_marker(exe_path, helper, "require-admin")
-            log("  + require-admin: enabled")
-        if args.single_instance:
-            _set_marker(exe_path, helper, "single-instance")
-            log("  + single-instance: enabled")
-    except (OSError, ValueError, RuntimeError) as exc:
-        log("  ! " + str(exc))
-        return discard_output(out_dir, 2, "launcher update failed")
+        log("- entry script")
+        payload.add_file(script, "main.py")
+
+        if not args.onefile:
+            log("- launcher")
+            if not prepare_launcher():
+                return abort(2, "launcher update failed")
+
+        if args.onefile:
+            log("- onefile")
+            try:
+                onefile_stats = payload.finish()
+            except (OSError, ValueError, RuntimeError) as exc:
+                log("  ! " + str(exc))
+                return abort(2, "onefile bundle failed")
+            log("  + archive: %d files, %.1f MB -> %.1f MB compressed" % (
+                onefile_stats["files"],
+                onefile_stats["uncompressed"] / 1048576.0,
+                onefile_stats["archive_size"] / 1048576.0))
+    finally:
+        if payload is not None:
+            payload.close()
 
     for warning in warnings:
         log("  ! " + warning)
+
+    if onefile_stats is not None:
+        log("done: %s (1 file, %.1f MB; %d payload files, %.1f MB unpacked)" % (
+            exe_path, os.path.getsize(exe_path) / 1048576.0,
+            onefile_stats["files"], onefile_stats["uncompressed"] / 1048576.0))
+        return 0
 
     count = total = 0
     folders = [out_dir]

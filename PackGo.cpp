@@ -14,6 +14,7 @@
 #include <vector>
 #include <cstring>
 #include <cwctype>
+#include <cstdint>
 
 #include "PackGo.h"
 #include "PackGoConfig.h"
@@ -790,6 +791,821 @@ void PrepareScripts(const std::wstring &data, const std::wstring &runtime,
 #endif
 }
 
+
+const unsigned char kOnefileFooterMagic[8] = { 'P', 'G', 'O', 'N', 'E', '0', '0', '1' };
+const unsigned int kOnefileVersion = 1;
+const unsigned int kOnefileAlgorithmRaw = 0;
+const unsigned int kOnefileAlgorithmXpressHuff = 4;
+const size_t kOnefileFooterSize = 48;
+const size_t kOnefileEntryHeaderSize = 24;
+const wchar_t kOnefileDirEnv[] = L"PACKGO_ONEFILE_DIR";
+const wchar_t kOnefileParentEnv[] = L"PACKGO_ONEFILE_PARENT_PID";
+const wchar_t kOnefileCleanupEnv[] = L"PACKGO_ONEFILE_CLEANUP";
+
+struct OnefileInfo
+{
+    unsigned int algorithm;
+    unsigned long long archive_offset;
+    unsigned long long archive_size;
+    unsigned long long total_size;
+    unsigned int entry_count;
+};
+
+unsigned int ReadU32(const unsigned char *data)
+{
+    return (unsigned int)data[0] | ((unsigned int)data[1] << 8) |
+           ((unsigned int)data[2] << 16) | ((unsigned int)data[3] << 24);
+}
+
+unsigned long long ReadU64(const unsigned char *data)
+{
+    unsigned long long value = 0;
+    for (int i = 7; i >= 0; --i)
+    {
+        value = (value << 8) | (unsigned long long)data[i];
+    }
+    return value;
+}
+
+std::wstring GetEnvValue(const wchar_t *name)
+{
+    DWORD need = ::GetEnvironmentVariableW(name, NULL, 0);
+    if (need == 0)
+    {
+        return std::wstring();
+    }
+    std::wstring value(need, L'\0');
+    DWORD got = ::GetEnvironmentVariableW(name, &value[0], need);
+    if (got == 0 || got >= need)
+    {
+        return std::wstring();
+    }
+    value.resize(got);
+    return value;
+}
+
+bool ParseDecimalPid(const std::wstring &text, DWORD &pid)
+{
+    if (text.empty() || text.size() > 10)
+    {
+        return false;
+    }
+    unsigned long long value = 0;
+    for (size_t i = 0; i < text.size(); ++i)
+    {
+        wchar_t ch = text[i];
+        if (ch < L'0' || ch > L'9')
+        {
+            return false;
+        }
+        value = value * 10 + (unsigned long long)(ch - L'0');
+        if (value == 0 || value > 0xFFFFFFFFULL)
+        {
+            return false;
+        }
+    }
+    pid = (DWORD)value;
+    return true;
+}
+
+DWORD CurrentParentProcessId()
+{
+    HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+    {
+        return 0;
+    }
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    const DWORD self = ::GetCurrentProcessId();
+    DWORD parent = 0;
+    BOOL ok = ::Process32FirstW(snapshot, &entry);
+    while (ok)
+    {
+        if (entry.th32ProcessID == self)
+        {
+            parent = entry.th32ParentProcessID;
+            break;
+        }
+        ok = ::Process32NextW(snapshot, &entry);
+    }
+    ::CloseHandle(snapshot);
+    return parent;
+}
+
+bool ReadExact(HANDLE handle, void *data, size_t size)
+{
+    unsigned char *cursor = (unsigned char *)data;
+    size_t done = 0;
+    while (done < size)
+    {
+        DWORD got = 0;
+        DWORD want = (DWORD)((size - done > (1u << 20)) ? (1u << 20) : (size - done));
+        if (!::ReadFile(handle, cursor + done, want, &got, NULL) || got == 0)
+        {
+            return false;
+        }
+        done += got;
+    }
+    return true;
+}
+
+bool WriteExact(HANDLE handle, const unsigned char *data, size_t size)
+{
+    size_t done = 0;
+    while (done < size)
+    {
+        DWORD put = 0;
+        DWORD want = (DWORD)((size - done > (1u << 20)) ? (1u << 20) : (size - done));
+        if (!::WriteFile(handle, data + done, want, &put, NULL) || put == 0)
+        {
+            return false;
+        }
+        done += put;
+    }
+    return true;
+}
+
+bool ReadOnefileInfo(const std::wstring &exe, OnefileInfo &info)
+{
+    if (exe.empty())
+    {
+        return false;
+    }
+    HANDLE handle = ::CreateFileW(exe.c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE)
+    {
+        return false;
+    }
+    LARGE_INTEGER size{};
+    bool ok = ::GetFileSizeEx(handle, &size) != FALSE &&
+              size.QuadPart >= (LONGLONG)kOnefileFooterSize;
+    unsigned char raw[kOnefileFooterSize];
+    if (ok)
+    {
+        LARGE_INTEGER offset{};
+        offset.QuadPart = size.QuadPart - (LONGLONG)kOnefileFooterSize;
+        ok = ::SetFilePointerEx(handle, offset, NULL, FILE_BEGIN) != FALSE &&
+             ReadExact(handle, raw, sizeof(raw));
+    }
+    ::CloseHandle(handle);
+    if (!ok || std::memcmp(raw, kOnefileFooterMagic, sizeof(kOnefileFooterMagic)) != 0)
+    {
+        return false;
+    }
+    const unsigned int version = ReadU32(raw + 8);
+    const unsigned int algorithm = ReadU32(raw + 12);
+    const unsigned long long archive_offset = ReadU64(raw + 16);
+    const unsigned long long archive_size = ReadU64(raw + 24);
+    const unsigned long long total_size = ReadU64(raw + 32);
+    const unsigned int entry_count = ReadU32(raw + 40);
+    const unsigned int reserved = ReadU32(raw + 44);
+    const unsigned long long footer_pos =
+        (unsigned long long)size.QuadPart - (unsigned long long)kOnefileFooterSize;
+    if (version != kOnefileVersion || reserved != 0 || entry_count == 0 ||
+        (algorithm != kOnefileAlgorithmRaw && algorithm != kOnefileAlgorithmXpressHuff) ||
+        archive_offset > footer_pos || archive_size > footer_pos - archive_offset ||
+        archive_offset + archive_size != footer_pos || archive_size < kOnefileEntryHeaderSize)
+    {
+        return false;
+    }
+    info.algorithm = algorithm;
+    info.archive_offset = archive_offset;
+    info.archive_size = archive_size;
+    info.total_size = total_size;
+    info.entry_count = entry_count;
+    return true;
+}
+
+bool EnsureDirectoryTree(const std::wstring &path)
+{
+    if (path.empty())
+    {
+        return false;
+    }
+    DWORD attr = ::GetFileAttributesW(path.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES)
+    {
+        return (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+    std::wstring parent = DirName(path);
+    if (!parent.empty() && parent != path && !EnsureDirectoryTree(parent))
+    {
+        return false;
+    }
+    if (::CreateDirectoryW(path.c_str(), NULL))
+    {
+        return true;
+    }
+    return ::GetLastError() == ERROR_ALREADY_EXISTS && DirExists(path);
+}
+
+bool RemoveTree(const std::wstring &path)
+{
+    DWORD attr = ::GetFileAttributesW(path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES)
+    {
+        DWORD err = ::GetLastError();
+        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+    }
+    bool ok = true;
+    if (attr & FILE_ATTRIBUTE_DIRECTORY)
+    {
+        WIN32_FIND_DATAW info;
+        HANDLE find = ::FindFirstFileW(Join(path, L"*").c_str(), &info);
+        if (find != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                if (wcscmp(info.cFileName, L".") == 0 || wcscmp(info.cFileName, L"..") == 0)
+                {
+                    continue;
+                }
+                if (!RemoveTree(Join(path, info.cFileName)))
+                {
+                    ok = false;
+                }
+            } while (::FindNextFileW(find, &info));
+            ::FindClose(find);
+        }
+        else
+        {
+            ok = false;
+        }
+        if (ok)
+        {
+            ::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+            if (!::RemoveDirectoryW(path.c_str()))
+            {
+                ok = false;
+            }
+        }
+        return ok;
+    }
+    ::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    return ::DeleteFileW(path.c_str()) != FALSE;
+}
+
+bool RemoveTreeRetry(const std::wstring &path)
+{
+    for (int attempt = 0; attempt < 20; ++attempt)
+    {
+        if (RemoveTree(path))
+        {
+            return true;
+        }
+        ::Sleep(attempt < 5 ? 50 : 200);
+    }
+    return RemoveTree(path);
+}
+
+bool SpawnCleanupHelper(const std::wstring &exe, const std::wstring &root)
+{
+    if (!::SetEnvironmentVariableW(kOnefileCleanupEnv, root.c_str()))
+    {
+        return false;
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::wstring command = QuoteArg(exe);
+    std::vector<wchar_t> buffer(command.begin(), command.end());
+    buffer.push_back(L'\0');
+    const BOOL ok = ::CreateProcessW(exe.c_str(), buffer.data(), NULL, NULL, FALSE,
+                                     CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    ::SetEnvironmentVariableW(kOnefileCleanupEnv, NULL);
+    if (!ok)
+    {
+        return false;
+    }
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+    return true;
+}
+
+int RunOnefileCleanupHelper()
+{
+    const std::wstring dir = GetEnvValue(kOnefileCleanupEnv);
+    if (dir.empty())
+    {
+        return -1;
+    }
+    const std::wstring full = FullPath(dir);
+    const std::wstring::size_type slash = full.find_last_of(L"\\/");
+    if (slash == std::wstring::npos ||
+        full.compare(slash + 1, 7, L"PackGo-") != 0)
+    {
+        return 0;
+    }
+    const ULONGLONG start = ::GetTickCount64();
+    int attempt = 0;
+    for (;;)
+    {
+        if (RemoveTree(full))
+        {
+            return 0;
+        }
+        if (::GetTickCount64() - start >= 60000)
+        {
+            return 1;
+        }
+        ::Sleep(attempt < 5 ? 100 : 500);
+        ++attempt;
+    }
+}
+
+bool CreateOnefileTempDir(std::wstring &root)
+{
+    wchar_t temp[MAX_PATH * 4 + 2];
+    DWORD length = ::GetTempPathW((DWORD)(sizeof(temp) / sizeof(temp[0])), temp);
+    if (length == 0 || length >= sizeof(temp) / sizeof(temp[0]))
+    {
+        return false;
+    }
+    std::wstring base(temp, length);
+    if (!EnsureDirectoryTree(base))
+    {
+        return false;
+    }
+    LARGE_INTEGER qpc{};
+    ::QueryPerformanceCounter(&qpc);
+    const unsigned long long stamp = ::GetTickCount64();
+    for (int attempt = 0; attempt < 32; ++attempt)
+    {
+        std::wstring name = L"PackGo-" + std::to_wstring(::GetCurrentProcessId()) +
+                            L"-" + std::to_wstring(stamp) +
+                            L"-" + std::to_wstring((unsigned long long)qpc.QuadPart) +
+                            L"-" + std::to_wstring(attempt);
+        std::wstring candidate = Join(base, name);
+        if (::CreateDirectoryW(candidate.c_str(), NULL))
+        {
+            root = candidate;
+            return true;
+        }
+        if (::GetLastError() != ERROR_ALREADY_EXISTS)
+        {
+            return false;
+        }
+    }
+    return false;
+}
+
+struct OnefileDecompressor
+{
+    typedef BOOL (WINAPI *CreateFn)(DWORD, void *, HANDLE *);
+    typedef BOOL (WINAPI *DecompressFn)(HANDLE, LPCVOID, SIZE_T, LPVOID, SIZE_T, SIZE_T *);
+    typedef BOOL (WINAPI *CloseFn)(HANDLE);
+
+    HMODULE module = NULL;
+    HANDLE handle = NULL;
+    DecompressFn fn_decompress = NULL;
+    CloseFn fn_close = NULL;
+
+    ~OnefileDecompressor()
+    {
+        Close();
+    }
+
+    bool Open(DWORD algorithm, std::wstring &error)
+    {
+        module = ::LoadLibraryW(L"cabinet.dll");
+        if (module == NULL)
+        {
+            error = L"无法加载 Windows 解压组件";
+            return false;
+        }
+        CreateFn fn_create = (CreateFn)::GetProcAddress(module, "CreateDecompressor");
+        fn_decompress = (DecompressFn)::GetProcAddress(module, "Decompress");
+        fn_close = (CloseFn)::GetProcAddress(module, "CloseDecompressor");
+        if (fn_create == NULL || fn_decompress == NULL || fn_close == NULL)
+        {
+            error = L"Windows 解压组件接口不完整";
+            return false;
+        }
+        if (!fn_create(algorithm, NULL, &handle))
+        {
+            error = L"无法初始化解压器（错误码 " + std::to_wstring(::GetLastError()) + L"）";
+            return false;
+        }
+        return true;
+    }
+
+    void Close()
+    {
+        if (handle != NULL && fn_close != NULL)
+        {
+            fn_close(handle);
+        }
+        handle = NULL;
+        if (module != NULL)
+        {
+            ::FreeLibrary(module);
+        }
+        module = NULL;
+        fn_decompress = NULL;
+        fn_close = NULL;
+    }
+
+    bool Decompress(const unsigned char *src, size_t src_size,
+                    unsigned char *dst, size_t dst_size, size_t &written)
+    {
+        SIZE_T got = 0;
+        if (!fn_decompress(handle, src, src_size, dst, dst_size, &got))
+        {
+            return false;
+        }
+        written = (size_t)got;
+        return true;
+    }
+};
+
+bool DecodeOnefilePath(const std::vector<unsigned char> &bytes, std::wstring &out)
+{
+    if (bytes.empty() || bytes.size() > 32767)
+    {
+        return false;
+    }
+    for (size_t i = 0; i < bytes.size(); ++i)
+    {
+        if (bytes[i] == 0)
+        {
+            return false;
+        }
+    }
+    int require = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                        reinterpret_cast<const char *>(bytes.data()),
+                                        (int)bytes.size(), NULL, 0);
+    if (require <= 0)
+    {
+        return false;
+    }
+    std::wstring wide((size_t)require, L'\0');
+    ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                          reinterpret_cast<const char *>(bytes.data()),
+                          (int)bytes.size(), &wide[0], require);
+    std::wstring normalized;
+    std::wstring part;
+    for (size_t i = 0; i <= wide.size(); ++i)
+    {
+        const wchar_t ch = (i < wide.size()) ? wide[i] : L'\\';
+        if (ch == L'\\' || ch == L'/')
+        {
+            if (part.empty() || part == L"." || part == L".." ||
+                part.find(L':') != std::wstring::npos)
+            {
+                return false;
+            }
+            if (!normalized.empty())
+            {
+                normalized.push_back(L'\\');
+            }
+            normalized += part;
+            part.clear();
+            continue;
+        }
+        if (ch < 0x20)
+        {
+            return false;
+        }
+        part.push_back(ch);
+    }
+    if (normalized.empty())
+    {
+        return false;
+    }
+    out = normalized;
+    return true;
+}
+
+bool ExtractOnefileBundle(const std::wstring &exe, const OnefileInfo &info,
+                          const std::wstring &root, std::wstring &error)
+{
+    HANDLE handle = ::CreateFileW(exe.c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE)
+    {
+        error = L"无法打开可执行文件";
+        return false;
+    }
+    LARGE_INTEGER offset{};
+    offset.QuadPart = (LONGLONG)info.archive_offset;
+    if (!::SetFilePointerEx(handle, offset, NULL, FILE_BEGIN))
+    {
+        ::CloseHandle(handle);
+        error = L"无法定位归档数据";
+        return false;
+    }
+    OnefileDecompressor codec;
+    if (info.algorithm == kOnefileAlgorithmXpressHuff &&
+        !codec.Open(info.algorithm, error))
+    {
+        ::CloseHandle(handle);
+        return false;
+    }
+    bool ok = true;
+    unsigned long long remaining = info.archive_size;
+    unsigned long long written_total = 0;
+    for (unsigned int index = 0; ok && index < info.entry_count; ++index)
+    {
+        if (remaining < kOnefileEntryHeaderSize)
+        {
+            error = L"归档条目头不完整";
+            ok = false;
+            break;
+        }
+        unsigned char header[kOnefileEntryHeaderSize];
+        if (!ReadExact(handle, header, sizeof(header)))
+        {
+            error = L"读取归档条目失败";
+            ok = false;
+            break;
+        }
+        remaining -= kOnefileEntryHeaderSize;
+        const unsigned int path_length = ReadU32(header);
+        const unsigned char type = header[4];
+        const unsigned char flags = header[5];
+        const unsigned int entry_reserved =
+            (unsigned int)header[6] | ((unsigned int)header[7] << 8);
+        const unsigned long long original_size = ReadU64(header + 8);
+        const unsigned long long stored_size = ReadU64(header + 16);
+        if (path_length == 0 || path_length > 32767 || type > 1 ||
+            entry_reserved != 0 || (flags & 0xFE) != 0 ||
+            (unsigned long long)path_length > remaining ||
+            stored_size > remaining || original_size > 0x80000000ULL)
+        {
+            error = L"归档条目头无效";
+            ok = false;
+            break;
+        }
+        std::vector<unsigned char> path_bytes(path_length);
+        if (!ReadExact(handle, path_bytes.data(), path_bytes.size()))
+        {
+            error = L"读取归档路径失败";
+            ok = false;
+            break;
+        }
+        remaining -= path_length;
+        std::wstring relative;
+        if (!DecodeOnefilePath(path_bytes, relative))
+        {
+            error = L"归档路径无效";
+            ok = false;
+            break;
+        }
+        if (type == 1)
+        {
+            if (original_size != 0 || stored_size != 0 || flags != 0 ||
+                !EnsureDirectoryTree(Join(root, relative)))
+            {
+                error = L"无法创建归档目录";
+                ok = false;
+                break;
+            }
+            continue;
+        }
+        if (stored_size > remaining)
+        {
+            error = L"归档数据不完整";
+            ok = false;
+            break;
+        }
+        std::vector<unsigned char> stored_data((size_t)stored_size);
+        if (stored_size > 0 && !ReadExact(handle, stored_data.data(), stored_data.size()))
+        {
+            error = L"读取归档文件失败";
+            ok = false;
+            break;
+        }
+        remaining -= stored_size;
+        std::vector<unsigned char> raw;
+        const unsigned char *data = NULL;
+        size_t data_size = 0;
+        if ((flags & 1) != 0)
+        {
+            if (info.algorithm != kOnefileAlgorithmXpressHuff || original_size > (1ULL << 32))
+            {
+                error = L"归档压缩格式无效";
+                ok = false;
+                break;
+            }
+            raw.resize((size_t)original_size);
+            size_t got = 0;
+            if (original_size > 0 &&
+                !codec.Decompress(stored_data.empty() ? NULL : stored_data.data(),
+                                  stored_data.size(), raw.data(), raw.size(), got))
+            {
+                error = L"解压归档文件失败";
+                ok = false;
+                break;
+            }
+            if (got != original_size)
+            {
+                error = L"解压归档文件大小不符";
+                ok = false;
+                break;
+            }
+            data = raw.empty() ? NULL : raw.data();
+            data_size = raw.size();
+        }
+        else
+        {
+            if (stored_size != original_size)
+            {
+                error = L"未压缩归档文件大小不符";
+                ok = false;
+                break;
+            }
+            data = stored_data.empty() ? NULL : stored_data.data();
+            data_size = stored_data.size();
+        }
+        std::wstring full = Join(root, relative);
+        if (!EnsureDirectoryTree(DirName(full)))
+        {
+            error = L"无法创建文件目录";
+            ok = false;
+            break;
+        }
+        HANDLE output = ::CreateFileW(full.c_str(), GENERIC_WRITE, 0, NULL,
+                                      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (output == INVALID_HANDLE_VALUE)
+        {
+            error = L"无法写入临时文件";
+            ok = false;
+            break;
+        }
+        bool written = WriteExact(output, data, data_size);
+        if (!::CloseHandle(output))
+        {
+            written = false;
+        }
+        if (!written)
+        {
+            error = L"写入临时文件失败";
+            ok = false;
+            break;
+        }
+        written_total += original_size;
+    }
+    if (ok && remaining != 0)
+    {
+        error = L"归档末尾存在多余数据";
+        ok = false;
+    }
+    if (ok && written_total != info.total_size)
+    {
+        error = L"归档总大小不符";
+        ok = false;
+    }
+    codec.Close();
+    ::CloseHandle(handle);
+    return ok;
+}
+
+void ReportOnefileError(const std::wstring &message)
+{
+    HANDLE err = ::GetStdHandle(STD_ERROR_HANDLE);
+    bool printed = false;
+    if (err != NULL && err != INVALID_HANDLE_VALUE)
+    {
+        std::string text = WideToUtf8(message);
+        text += "\n";
+        DWORD written = 0;
+        printed = ::WriteFile(err, text.data(), (DWORD)text.size(), &written, NULL) != FALSE;
+    }
+#if !defined(PACKGO_NO_MESSAGEBOX)
+    if (!printed)
+    {
+        ::MessageBoxW(NULL, message.c_str(), L"PackGo", MB_OK | MB_ICONERROR);
+    }
+#endif
+}
+
+bool OnefileDirectChild(std::wstring &root)
+{
+    const std::wstring dir = GetEnvValue(kOnefileDirEnv);
+    DWORD expected = 0;
+    if (dir.empty() || !ParseDecimalPid(GetEnvValue(kOnefileParentEnv), expected))
+    {
+        return false;
+    }
+    if (CurrentParentProcessId() != expected)
+    {
+        return false;
+    }
+    const std::wstring full = FullPath(dir);
+    if (!DirExists(full))
+    {
+        return false;
+    }
+    root = full;
+    return true;
+}
+
+bool OnefileSpawnRoot(std::wstring &root)
+{
+    const std::wstring dir = GetEnvValue(kOnefileDirEnv);
+    if (dir.empty())
+    {
+        return false;
+    }
+    const std::wstring full = FullPath(dir);
+    if (!DirExists(full))
+    {
+        return false;
+    }
+    root = full;
+    return true;
+}
+
+// An independent relaunch can outlive the application that started it.
+// Windows pins the inherited cwd even while this launcher is only waiting.
+// Leave the previous extraction before unpacking; the Python bootstrap still
+// switches to the new core directory. Direct and spawn children bypass this.
+bool ReleaseInheritedOnefileCwd()
+{
+    const std::wstring previous = FullPath(GetEnvValue(kOnefileDirEnv));
+    if (previous.empty())
+    {
+        return true;
+    }
+    const std::wstring cwd = FullPath(L".");
+    const size_t n = previous.size();
+    if (cwd.size() < n || (cwd.size() > n && cwd[n] != L'\\' && cwd[n] != L'/') ||
+        _wcsnicmp(cwd.c_str(), previous.c_str(), n) != 0)
+    {
+        return true;
+    }
+    wchar_t system[MAX_PATH + 1];
+    const UINT length = ::GetSystemDirectoryW(system, MAX_PATH + 1);
+    return length > 0 && length <= MAX_PATH && ::SetCurrentDirectoryW(system) != FALSE;
+}
+
+int RunOnefileParent(const std::wstring &exe, const OnefileInfo &info)
+{
+    if (!ReleaseInheritedOnefileCwd())
+    {
+        ReportOnefileError(L"PackGo 单文件启动失败。\n\n无法切换出上一个实例的临时目录。");
+        return 1;
+    }
+    std::wstring root;
+    if (!CreateOnefileTempDir(root))
+    {
+        ReportOnefileError(L"PackGo 单文件启动失败。\n\n无法创建临时解压目录。");
+        return 1;
+    }
+    std::wstring error;
+    if (!ExtractOnefileBundle(exe, info, root, error))
+    {
+        RemoveTreeRetry(root);
+        ReportOnefileError(L"PackGo 单文件启动失败。\n\n解压归档失败：" + error);
+        return 1;
+    }
+    SetEnv(kOnefileDirEnv, root);
+    SetEnv(kOnefileParentEnv, std::to_wstring(::GetCurrentProcessId()));
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::wstring command = ::GetCommandLineW();
+    std::vector<wchar_t> buffer(command.begin(), command.end());
+    buffer.push_back(L'\0');
+    if (!::CreateProcessW(exe.c_str(), buffer.data(), NULL, NULL, TRUE, 0,
+                          NULL, NULL, &si, &pi))
+    {
+        const DWORD code = ::GetLastError();
+        RemoveTreeRetry(root);
+        ReportOnefileError(L"PackGo 单文件启动失败。\n\n无法启动应用进程（错误码 " +
+                           std::to_wstring(code) + L"）。");
+        return 1;
+    }
+    ::CloseHandle(pi.hThread);
+    ::WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    ::GetExitCodeProcess(pi.hProcess, &exit_code);
+    ::CloseHandle(pi.hProcess);
+    if (!RemoveTreeRetry(root))
+    {
+        SpawnCleanupHelper(exe, root);
+    }
+    return (int)exit_code;
+}
+
+void AttachParentConsoleIfNeeded()
+{
+#ifndef PACKGO_CONSOLE
+    if (::GetStdHandle(STD_OUTPUT_HANDLE) == NULL)
+    {
+        if (::AttachConsole(ATTACH_PARENT_PROCESS))
+        {
+            freopen("CONOUT$", "w", stdout);
+            freopen("CONOUT$", "w", stderr);
+        }
+    }
+#endif
+}
+
 }
 
 
@@ -999,26 +1815,54 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
     {
         return elevated;
     }
-    if (!packgo::AcquireSingleInstance())
+    const int cleanup = packgo::RunOnefileCleanupHelper();
+    if (cleanup >= 0)
     {
-        return 0;
+        return cleanup;
     }
 
-#ifndef PACKGO_CONSOLE
-
-
-    if (::GetStdHandle(STD_OUTPUT_HANDLE) == NULL)
+    const std::wstring exe = packgo::ModulePath();
+    packgo::OnefileInfo info{};
+    const bool onefile = packgo::ReadOnefileInfo(exe, info);
+    bool direct_child = false;
+    bool spawn_reuse = false;
+    std::wstring extract_root;
+    if (onefile)
     {
-        if (::AttachConsole(ATTACH_PARENT_PROCESS))
+        if (packgo::OnefileDirectChild(extract_root))
         {
-            freopen("CONOUT$", "w", stdout);
-            freopen("CONOUT$", "w", stderr);
+            direct_child = true;
+        }
+        else if (packgo::OnefileSpawnRoot(extract_root) && packgo::IsSpawnChild())
+        {
+            spawn_reuse = true;
         }
     }
-#endif
+    if (!direct_child && !spawn_reuse)
+    {
+        if (!packgo::AcquireSingleInstance())
+        {
+            return 0;
+        }
+    }
+
+    packgo::AttachParentConsoleIfNeeded();
+
+    if (onefile && !direct_child && !spawn_reuse)
+    {
+        return packgo::RunOnefileParent(exe, info);
+    }
 
     PackGo app;
-    if (!app.Init(NULL, true))
+    if (direct_child || spawn_reuse)
+    {
+        const std::wstring data = packgo::Join(extract_root, PACKGO_DATA_DIR_NAME);
+        if (!app.Init(data.c_str(), true))
+        {
+            return 1;
+        }
+    }
+    else if (!app.Init(NULL, true))
     {
         return 1;
     }
