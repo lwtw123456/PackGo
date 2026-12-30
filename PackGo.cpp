@@ -2154,7 +2154,7 @@ bool DecryptCodeBundlePayload(const std::vector<unsigned char> &raw,
     std::memset(&vm, 0, sizeof(vm));
     std::vector<unsigned char> bytecode(kPackGoQvmBytecode,
                                         kPackGoQvmBytecode + kPackGoQvmBytecodeSize);
-    const bool loaded = VM_Create(&vm, "packgo_guard.qvm", bytecode.data(),
+    const bool loaded = VM_Create(&vm, "", bytecode.data(),
                                   (int)bytecode.size(),
                                   QvmSystemCalls) == 0;
     int result = -1;
@@ -2175,7 +2175,7 @@ bool DecryptCodeBundlePayload(const std::vector<unsigned char> &raw,
         }
         else if (!loaded)
         {
-            error = L"cannot initialize code bundle virtual machine";
+            error = L"cannot initialize code bundle runtime";
             if (fault != NULL && fault[0] != '\0')
             {
                 const std::wstring detail = Utf8ToWide(fault);

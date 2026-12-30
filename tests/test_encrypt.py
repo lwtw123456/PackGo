@@ -19,7 +19,7 @@ with patch.object(sys, 'path', [str(ROOT / 'packer')] + sys.path):
 
 
 EXPECTED_NOTICE_HASH = (
-    'a7cc86bf947be66e626b4f80ea0b215e821c082349e40d0429f2c3158a00314b'
+    '333cf619c1b3e1d43e6a4a346b24535d40f9a7f7c5edb5f1e536bc753f06bfb3'
 )
 
 
@@ -150,8 +150,8 @@ def write_project(root, files=None):
 class BundleUnitTests(unittest.TestCase):
     def test_notice_literal_and_cng_digest(self):
         notice = packer.PROTECTION_NOTICE
-        self.assertEqual(len(notice.split('\n')), 3)
-        self.assertEqual(len(notice.encode('utf-8')), 705)
+        self.assertEqual(len(notice.split('\n')), 2)
+        self.assertEqual(len(notice.encode('utf-8')), 398)
         digest = hashlib.sha256(notice.encode('utf-8')).hexdigest()
         self.assertEqual(digest, EXPECTED_NOTICE_HASH)
         self.assertEqual(packer._cng_sha256(notice.encode('utf-8')).hex(), digest)
@@ -236,8 +236,9 @@ class BundleUnitTests(unittest.TestCase):
 
             self.assertFalse((out / 'main.py').exists())
             self.assertFalse((out / 'pkg' / 'mod.py').exists())
+            self.assertFalse((out / 'pkg').exists())
             self.assertFalse((out / 'generated.py').exists())
-            self.assertTrue((out / 'pkg').is_dir())
+            self.assertTrue((out / 'Scripts').is_dir())
             self.assertEqual((out / 'data.txt').read_bytes(), b'data')
             self.assertEqual((out / 'static.txt').read_bytes(), b'plain')
             self.assertEqual((out / 'Scripts' / 'tool.py').read_bytes(),
@@ -254,6 +255,45 @@ class BundleUnitTests(unittest.TestCase):
             self.assertNotIn(b'pkg', blob)
             payload.finish()
             self.assertEqual(bundle.read_bytes(), blob)
+
+    def test_encrypted_payload_excludes_asset_paths(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            out = root / 'out'
+            plain = root / 'host' / 'core.py'
+            secret = root / 'host' / 'secret.py'
+            plain.parent.mkdir()
+            plain.write_bytes(b'VALUE = 1\n')
+            secret.write_bytes(b'VALUE = 2\n')
+            payload = packer.EncryptedPayload(
+                packer.DirPayload(str(out)), excluded=['host/core.py'])
+            payload.add_batch([
+                (str(plain), 'host/core.py'),
+                (str(secret), 'host/secret.py'),
+            ])
+            payload.finish()
+            self.assertTrue((out / 'host' / 'core.py').is_file())
+            self.assertFalse((out / 'host' / 'secret.py').exists())
+            decoded = packer.decode_code_bundle(
+                (out / packer.CODE_BUNDLE_REL).read_bytes())
+            self.assertEqual(decoded, {'host/secret.py': b'VALUE = 2\n'})
+            self.assertFalse((out / 'host' / 'empty').exists())
+
+    def test_encrypted_payload_keeps_site_packages_plain(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            out = root / 'out'
+            src = root / 'third_party.py'
+            src.write_bytes(b'VALUE = 1\n')
+            payload = packer.EncryptedPayload(packer.DirPayload(str(out)))
+            payload.add_file(str(src), 'site-packages/demo/__init__.py')
+            payload.add_file(str(src), 'pkg/mod.py')
+            payload.finish()
+            self.assertTrue((out / 'site-packages' / 'demo' / '__init__.py').is_file())
+            self.assertFalse((out / 'pkg' / 'mod.py').exists())
+            decoded = packer.decode_code_bundle(
+                (out / packer.CODE_BUNDLE_REL).read_bytes())
+            self.assertEqual(decoded, {'pkg/mod.py': b'VALUE = 1\n'})
 
     def test_encrypted_payload_onefile_backend(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -371,6 +411,45 @@ class EncryptIntegrationTests(unittest.TestCase):
                        'PACKGO_CODE_KEY'):
             self.assertNotIn(marker, source)
         self.assertIn('PACKGO_CODE_PTR', source)
+
+    def test_onedir_encrypt_excludes_explicit_assets_from_bundle(self):
+        files = {
+            'main.py': (
+                'from host import core, secret\n'
+                'print("MAIN", core.VALUE, secret.VALUE)\n'
+            ),
+            'host/__init__.py': '',
+            'host/core.py': 'VALUE = "CORE"\n',
+            'host/secret.py': 'VALUE = "SECRET"\n'
+                              '# ENCRYPTED_SOURCE_MARKER_9C31F1\n',
+            'scratch/__init__.py': '',
+            'scratch/runner.py': (
+                'from host import core\n'
+                'print("ASSET", core.VALUE)\n'
+            ),
+        }
+        script = write_project(self.root, files)
+        out = self.pack(script, '--encrypt', '--assets', 'host,scratch')
+        core = out / 'core'
+        self.assertTrue((core / 'host' / '__init__.py').is_file())
+        self.assertTrue((core / 'host' / 'core.py').is_file())
+        self.assertTrue((core / 'host' / 'secret.py').is_file())
+        self.assertTrue((core / 'scratch' / 'runner.py').is_file())
+        decoded = packer.decode_code_bundle(
+            (core / packer.CODE_BUNDLE_REL).read_bytes())
+        self.assertEqual(sorted(decoded), ['main.py'])
+
+        run = subprocess.run([str(out / 'Probe.exe')], cwd=script.parent,
+                             env=self.env, capture_output=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('MAIN CORE SECRET', decode_text(run.stdout))
+
+        asset_run = subprocess.run(
+            [str(core / '.runtime' / 'python.exe'),
+             str(core / 'scratch' / 'runner.py')],
+            cwd=core, env=self.env, capture_output=True, timeout=60)
+        self.assertEqual(asset_run.returncode, 0, asset_run.stderr)
+        self.assertIn('ASSET CORE', decode_text(asset_run.stdout))
 
     def test_onedir_encrypt_raw_bundle_runs(self):
         raw = os.urandom(131072)
