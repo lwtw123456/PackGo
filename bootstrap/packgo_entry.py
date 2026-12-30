@@ -13,7 +13,6 @@ _REAL_EXISTS = os.path.exists
 _REAL_ISFILE = os.path.isfile
 
 CODE_INNER_MAGIC = b"PGCODEM1"
-CODE_BUNDLE_REL = os.path.join(".packgo", "code.pak")
 CODE_PTR_ENV = "PACKGO_CODE_PTR"
 CODE_SIZE_ENV = "PACKGO_CODE_SIZE"
 CODE_EVENT_ENV = "PACKGO_CODE_EVENT"
@@ -768,8 +767,7 @@ def _bootstrap():
     _prepare_environ(runtime, scripts)
     _prepare_qt(data)
     code_files = None
-    bundle_path = os.path.join(data, CODE_BUNDLE_REL)
-    if os.path.isfile(bundle_path):
+    if os.environ.get(CODE_PTR_ENV):
         try:
             code_files = _load_code_bundle(data)
         except Exception as exc:

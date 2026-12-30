@@ -22,7 +22,7 @@
 #include "packgo_icon.h"
 
 #ifndef PACKGO_PACK_VERSION
-#define PACKGO_PACK_VERSION "1.5.1"
+#define PACKGO_PACK_VERSION "1.5.2"
 #endif
 
 namespace {
@@ -407,6 +407,10 @@ bool set_anti_vm(const std::wstring &exe_path, std::wstring &message) {
     return set_marker_resource(exe_path, L"ANTI_VM", L"anti-vm", message);
 }
 
+bool set_encrypted(const std::wstring &exe_path, std::wstring &message) {
+    return set_marker_resource(exe_path, L"ENCRYPTED", L"encrypted", message);
+}
+
 void print_usage() {
     printf("packgo %s\n", PACKGO_PACK_VERSION);
     printf("Build a self-contained PackGo project from a Python installation or venv.\n\n");
@@ -510,6 +514,18 @@ int main() {
         }
         std::wstring message;
         if (!set_anti_vm(raw[1], message)) {
+            report_error(message);
+            return 1;
+        }
+        return 0;
+    }
+    if (!raw.empty() && raw[0] == L"--set-encrypted") {
+        if (raw.size() != 2) {
+            report_error(L"usage: packgo_pack.exe --set-encrypted <exe>");
+            return 2;
+        }
+        std::wstring message;
+        if (!set_encrypted(raw[1], message)) {
             report_error(message);
             return 1;
         }

@@ -15,7 +15,7 @@ option(PACKGO_CONSOLE "Build PackGo as a console application (debugging only)." 
 set(PACKGO_OUTPUT_NAME "PackGo" CACHE STRING "Output name of the launcher executable")
 
 set(BOOTSTRAP_HEADER "${CMAKE_CURRENT_BINARY_DIR}/bootstrap_code.h")
-set(QVM_HEADER "${CMAKE_CURRENT_BINARY_DIR}/qvm_code.h")
+set(GUARD_HEADER "${CMAKE_CURRENT_BINARY_DIR}/guard_code.h")
 
 add_custom_command(
 	OUTPUT ${BOOTSTRAP_HEADER}
@@ -28,31 +28,23 @@ add_custom_command(
 	COMMENT "Embedding PackGo bootstrap")
 
 add_custom_command(
-	OUTPUT ${QVM_HEADER}
-	COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/build_qvm.py
-		--lcc ${CMAKE_CURRENT_SOURCE_DIR}/third_party/q3vm/bin/win32/lcc.exe
-		--q3asm ${CMAKE_CURRENT_SOURCE_DIR}/third_party/q3vm/bin/win32/q3asm.exe
-		--source ${CMAKE_CURRENT_SOURCE_DIR}/qvm/packgo_guard.c
-		--syscalls ${CMAKE_CURRENT_SOURCE_DIR}/qvm/packgo_guard_syscalls.asm
-		--out ${QVM_HEADER}
-		--work ${CMAKE_CURRENT_BINARY_DIR}/qvm
+	OUTPUT ${GUARD_HEADER}
+	COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/build_guard.py
+		--out ${GUARD_HEADER}
 	DEPENDS
-		${CMAKE_CURRENT_SOURCE_DIR}/qvm/packgo_guard.c
-		${CMAKE_CURRENT_SOURCE_DIR}/qvm/packgo_guard_syscalls.asm
-		${CMAKE_CURRENT_SOURCE_DIR}/tools/build_qvm.py
-	COMMENT "Building embedded q3vm bytecode")
+		${CMAKE_CURRENT_SOURCE_DIR}/tools/build_guard.py
+	COMMENT "Building embedded guard bytecode")
 
 if(PACKGO_CONSOLE)
-	add_executable(PackGo PackGo.cpp third_party/anti_debug.cpp third_party/q3vm/vm.c ${BOOTSTRAP_HEADER} ${QVM_HEADER})
+	add_executable(PackGo PackGo.cpp third_party/anti_debug.cpp ${BOOTSTRAP_HEADER} ${GUARD_HEADER})
 	target_compile_definitions(PackGo PRIVATE PACKGO_CONSOLE)
 else()
-	add_executable(PackGo WIN32 PackGo.cpp third_party/anti_debug.cpp third_party/q3vm/vm.c ${BOOTSTRAP_HEADER} ${QVM_HEADER})
+	add_executable(PackGo WIN32 PackGo.cpp third_party/anti_debug.cpp ${BOOTSTRAP_HEADER} ${GUARD_HEADER})
 endif()
 
 set_target_properties(PackGo PROPERTIES OUTPUT_NAME "${PACKGO_OUTPUT_NAME}")
 target_include_directories(PackGo PRIVATE ${CMAKE_CURRENT_BINARY_DIR}
-	${CMAKE_CURRENT_SOURCE_DIR}/third_party
-	${CMAKE_CURRENT_SOURCE_DIR}/third_party/q3vm)
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 
 set(PACK_CORE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/pack_code.h")
 add_custom_command(
@@ -92,6 +84,7 @@ if(CMAKE_GENERATOR MATCHES "Visual Studio")
 			$<$<CONFIG:MinSizeRel>:/MT>
 			$<$<CONFIG:RelWithDebInfo>:/MT>
 			)
+
 		target_link_options(${target} PRIVATE /INCREMENTAL:NO /NODEFAULTLIB:MSVCRT
 			$<$<CONFIG:Release>:/LTCG>
 			$<$<CONFIG:Release>:/OPT:REF>

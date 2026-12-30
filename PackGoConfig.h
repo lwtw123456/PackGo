@@ -42,7 +42,7 @@ inline std::wstring RuntimeExeName()
 
 inline std::wstring VersionText()
 {
-    return L"PackGo 1.5.1";
+    return L"PackGo 1.5.2";
 }
 
 inline std::wstring CodePath()

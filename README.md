@@ -70,10 +70,10 @@ packgo <script.py> [options]
 | `--icon PATH` | exe 图标；支持 `.ico` 及 PNG/JPEG/BMP/TGA/GIF，不传则不带图标 |
 | `--require-admin` | 未以管理员运行时经 UAC 提权重启，并传递原参数 |
 | `--single-instance` | 同一可执行文件只允许运行一个实例，重复启动时新进程立即退出 |
-| `--anti-vm` | 启动时调用 `IsVirtualMachineDetected()` 检测虚拟机（CPUID 厂商标识，Hyper-V 视为正常环境），命中后弹窗提示并退出 |
+| `--anti-vm` | 启动时检测虚拟机环境，命中后弹窗提示并退出 |
 | `--force` | 覆盖已存在的输出目录 |
 | `--onefile` | 把 `core` 压缩归档到 exe 末尾，只输出单个 `<name>.exe`；启动时解压到 `%TEMP%\PackGo-*`，退出后自动清理，支持 `--single-instance` 与 `multiprocessing` spawn |
-| `--encrypt` | 把打包的 Python 代码压缩并 AES-256 加密为 `core\.packgo\code.pak`，运行时由启动器派生密钥并在内存中加载；支持 onedir 与 `--onefile` |
+| `--encrypt` | 对打包的 Python 业务代码进行加密保护，写入 `core\.packgo\code.pak`，运行时在内存中加载；支持 onedir 与 `--onefile` |
 | `-v` / `--verbose` | 输出最终选中的解释器 |
 | `--help` / `--version` | 帮助 / 版本 |
 
@@ -112,7 +112,7 @@ packgo <script.py> [options]
 
 加 `--onefile` 时输出目录只有 `<name>.exe`：运行所需内容以压缩归档附在 exe 末尾，启动时解压到 `%TEMP%\PackGo-*` 后运行，应用退出后清理临时目录。单文件模式下 `sys._MEIPASS` 指向解压后的 `core`，`sys.frozen` 为 `True`。
 
-加 `--encrypt` 时，业务代码的 Python 模块被写入 `core\.packgo\code.pak`（整体压缩后做 AES-256-GCM 加密，密钥为编译期保护提示文本的 SHA-256）。运行时由 C++ 启动器通过 Windows CNG 派生密钥、完成 AES-256-GCM 解密与解压，再通过进程内内存缓冲区交给 Python bootstrap；bootstrap 读取后立即通知启动器清零释放缓冲区，并将各模块直接编译为 code object，只保留 code object 不再持有明文源码，明文不落盘，bootstrap 中不包含加解密实现；`site-packages\`、`.runtime\`、`Scripts\` 与 `--assets` 中显式指定的文件/目录保持明文，不写入 `code.pak`；即使这些路径同时被静态 import 分析收集，也会直接从代码包中排除，由 `--assets` 按原样复制到 `core`。启动器每 2 秒调用 `IsDebuggerDetected()` 检查调试器，检测到调试器时向 stderr、stdout 和 OutputDebugString 输出保护提示并停止检查。`--runtime-dlls` 与 `--encrypt` 同用时自动保留 `ctypes`。
+加 `--encrypt` 时，业务代码的 Python 模块被写入 `core\.packgo\code.pak`，运行时在内存中解密加载，明文不落盘；`site-packages\`、`.runtime\`、`Scripts\` 与 `--assets` 中显式指定的文件/目录保持明文，不写入 `code.pak`。启动器包含调试器检测，命中时输出保护提示。`--runtime-dlls` 与 `--encrypt` 同用时自动保留 `ctypes`。
 
 `multiprocessing` 的 spawn 工作进程复用当前解压目录。通过 `sys.executable` 独立重启同一单文件应用时，新实例使用自己的解压目录，启动器会在解压前离开继承的旧实例目录，避免阻塞旧实例清理。Python 应用的工作目录仍是各自的 `core`。若启动其他长期运行的外部程序，请显式指定解压目录之外的 `cwd`，以免占用临时目录。
 
@@ -156,4 +156,4 @@ PackGo\
 
 ## 许可
 
-MIT License，详见 [LICENSE](LICENSE)。
+MIT License，详见 [LICENSE](LICENSE)。第三方组件许可见 [third_party/LICENSE.NovaProtect](third_party/LICENSE.NovaProtect)。

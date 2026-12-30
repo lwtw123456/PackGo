@@ -1,6 +1,7 @@
 """Tests for the --encrypt code bundle and anti-debug notice."""
 
 import ctypes
+from ctypes import wintypes
 import hashlib
 import os
 from pathlib import Path
@@ -31,6 +32,23 @@ def decode_text(data):
 
 
 SOURCE_MARKER = b'ENCRYPTED_SOURCE_MARKER_9C31F1'
+
+
+def has_marker(exe, name):
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.LoadLibraryExW.argtypes = [wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD]
+    k32.LoadLibraryExW.restype = wintypes.HMODULE
+    k32.FindResourceW.argtypes = [wintypes.HMODULE, wintypes.LPCWSTR, wintypes.LPCWSTR]
+    k32.FindResourceW.restype = wintypes.HRSRC
+    k32.FreeLibrary.argtypes = [wintypes.HMODULE]
+    k32.FreeLibrary.restype = wintypes.BOOL
+    handle = k32.LoadLibraryExW(str(exe), None, 2)
+    if not handle:
+        raise OSError('LoadLibraryExW failed: %d' % ctypes.get_last_error())
+    try:
+        return bool(k32.FindResourceW(handle, name, 'PACKGO'))
+    finally:
+        k32.FreeLibrary(handle)
 
 
 def unpack_onefile(path):
@@ -515,6 +533,29 @@ class EncryptIntegrationTests(unittest.TestCase):
         self.assertNotIn('INFO 加密助手', combined)
         self.assertNotIn('ASSET 外部资源', combined)
 
+    def test_encrypted_package_requires_code_bundle(self):
+        script = write_project(self.root)
+        out = self.pack(script, '--encrypt')
+        (out / 'core' / packer.CODE_BUNDLE_REL).unlink()
+        run = subprocess.run([str(out / 'Probe.exe')], cwd=script.parent,
+                             env=self.env, capture_output=True, timeout=60)
+        self.assertNotEqual(run.returncode, 0)
+        combined = decode_text(run.stdout + run.stderr)
+        self.assertIn('cannot read encrypted code bundle', combined)
+        self.assertNotIn('INFO 加密助手', combined)
+
+    def test_plain_package_ignores_stray_code_bundle(self):
+        script = self.root / 'stray.py'
+        script.write_text('print("STRAY_OK", flush=True)\n', encoding='utf-8')
+        out = self.pack(script)
+        bundle = out / 'core' / packer.CODE_BUNDLE_REL
+        bundle.parent.mkdir(parents=True, exist_ok=True)
+        bundle.write_bytes(b'not a code bundle')
+        run = subprocess.run([str(out / 'Probe.exe')], cwd=script.parent,
+                             env=self.env, capture_output=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('STRAY_OK', decode_text(run.stdout).replace('\r\n', '\n'))
+
     def test_no_debugger_notice_when_running_normally(self):
         script = self.root / 'normal.py'
         script.write_text(
@@ -525,6 +566,7 @@ class EncryptIntegrationTests(unittest.TestCase):
             '    time.sleep(0.05)\n'
             'print("NORMAL_DONE", flush=True)\n', encoding='utf-8')
         out = self.pack(script, '--encrypt')
+        self.assertTrue(has_marker(out / 'Probe.exe', 'ENCRYPTED'))
         run = subprocess.run([str(out / 'Probe.exe')], cwd=script.parent,
                              env=self.env, capture_output=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -533,6 +575,55 @@ class EncryptIntegrationTests(unittest.TestCase):
         self.assertIn('NORMAL_DONE', out_text)
         self.assertNotIn(packer.PROTECTION_NOTICE.encode('utf-8'),
                          run.stdout + run.stderr)
+
+    def test_debugger_notice_disabled_without_encrypt(self):
+        script = self.root / 'plain_guard.py'
+        script.write_text(
+            'import time\n'
+            'print("PLAIN_START", flush=True)\n'
+            'deadline = time.monotonic() + 3.2\n'
+            'while time.monotonic() < deadline:\n'
+            '    time.sleep(0.05)\n'
+            'print("PLAIN_DONE", flush=True)\n', encoding='utf-8')
+        out = self.pack(script)
+        self.assertFalse(has_marker(out / 'Probe.exe', 'ENCRYPTED'))
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        k32.DebugActiveProcess.argtypes = [ctypes.c_ulong]
+        k32.DebugActiveProcess.restype = ctypes.c_int
+        k32.DebugActiveProcessStop.argtypes = [ctypes.c_ulong]
+        k32.DebugActiveProcessStop.restype = ctypes.c_int
+        k32.WaitForDebugEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        k32.WaitForDebugEvent.restype = ctypes.c_int
+        k32.ContinueDebugEvent.argtypes = [ctypes.c_ulong, ctypes.c_ulong,
+                                           ctypes.c_ulong]
+        k32.ContinueDebugEvent.restype = ctypes.c_int
+        proc = subprocess.Popen([str(out / 'Probe.exe')], cwd=script.parent,
+                                env=self.env, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+        event = ctypes.create_string_buffer(256)
+        active = False
+        try:
+            time.sleep(0.15)
+            self.assertTrue(k32.DebugActiveProcess(proc.pid),
+                            ctypes.get_last_error())
+            active = True
+            deadline = time.monotonic() + 15.0
+            while proc.poll() is None and time.monotonic() < deadline:
+                if not k32.WaitForDebugEvent(ctypes.cast(event, ctypes.c_void_p), 100):
+                    continue
+                raw = event.raw
+                pid = int.from_bytes(raw[4:8], 'little')
+                tid = int.from_bytes(raw[8:12], 'little')
+                k32.ContinueDebugEvent(pid, tid, 0x00010002)
+        finally:
+            if active and proc.poll() is None:
+                k32.DebugActiveProcessStop(proc.pid)
+            out_bytes, err_bytes = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 0, err_bytes)
+        combined = out_bytes + err_bytes
+        self.assertIn(b'PLAIN_START', out_bytes)
+        self.assertIn(b'PLAIN_DONE', out_bytes)
+        self.assertNotIn(packer.PROTECTION_NOTICE.encode('utf-8'), combined)
 
     def test_debugger_notice_emitted_once_to_all_channels(self):
         script = self.root / 'guard.py'

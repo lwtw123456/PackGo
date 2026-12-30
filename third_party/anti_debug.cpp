@@ -1,3 +1,6 @@
+// Copyright (c) 2026 NovaProtect
+// Licensed under the MIT License. See third_party/LICENSE.NovaProtect.
+
 // NovaProtect Anti-Debug Module Implementation
 //
 // Modified by lwtw123456, 2026-12-30: trimmed to a standalone Windows x64

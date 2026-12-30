@@ -1,3 +1,6 @@
+// Copyright (c) 2026 NovaProtect
+// Licensed under the MIT License. See third_party/LICENSE.NovaProtect.
+
 #pragma once
 // NovaProtect Anti-Debug Module
 // Multiple detection layers, configurable strength

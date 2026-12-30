@@ -4095,6 +4095,9 @@ def main(argv=None):
             if args.anti_vm:
                 _set_marker(exe_path, helper, "anti-vm")
                 log("  + anti-vm: enabled")
+            if args.encrypt:
+                _set_marker(exe_path, helper, "encrypted")
+                log("  + encrypted: enabled")
         except (OSError, ValueError, RuntimeError) as exc:
             log("  ! " + str(exc))
             return False

@@ -20,15 +20,7 @@
 #include "PackGo.h"
 #include "PackGoConfig.h"
 #include "anti_debug.h"
-#include "qvm_code.h"
-
-extern "C"
-{
-#include "vm.h"
-}
-
-
-static thread_local const char *g_packgo_qvm_fault = NULL;
+#include "guard_code.h"
 
 
 namespace packgo
@@ -171,6 +163,11 @@ bool SingleInstance()
 bool AntiVm()
 {
     return ::FindResourceW(NULL, L"ANTI_VM", L"PACKGO") != NULL;
+}
+
+bool Encrypted()
+{
+    return ::FindResourceW(NULL, L"ENCRYPTED", L"PACKGO") != NULL;
 }
 
 std::wstring InstanceMutexName()
@@ -1826,7 +1823,7 @@ bool ReadCodeBundleFile(const std::wstring &path, std::vector<unsigned char> &ou
     return ok;
 }
 
-struct QvmCodeBundleJob
+struct GuardCodeBundleJob
 {
     const std::vector<unsigned char> *raw = NULL;
     std::vector<unsigned char> *inner = NULL;
@@ -1834,10 +1831,110 @@ struct QvmCodeBundleJob
     std::wstring error;
 };
 
-static thread_local QvmCodeBundleJob *g_qvm_job = NULL;
+static thread_local GuardCodeBundleJob *g_guard_job = NULL;
 
-static bool QvmHashSha256(const unsigned char *data, ULONG length,
-                          unsigned char key[32])
+static const size_t kGuardVmDataSize = 1024;
+static const size_t kGuardVmStackSize = 32;
+static const size_t kGuardVmLocalCount = 16;
+
+enum GuardVmOpcode : unsigned char
+{
+    kGuardOpPush = 1,
+    kGuardOpLoad = 2,
+    kGuardOpStore = 3,
+    kGuardOpLd32 = 4,
+    kGuardOpAdd = 16,
+    kGuardOpSub = 17,
+    kGuardOpAnd = 18,
+    kGuardOpOr = 19,
+    kGuardOpXor = 20,
+    kGuardOpShl = 21,
+    kGuardOpShr = 22,
+    kGuardOpEq = 32,
+    kGuardOpNe = 33,
+    kGuardOpLt = 34,
+    kGuardOpGt = 35,
+    kGuardOpJmp = 48,
+    kGuardOpJz = 49,
+    kGuardOpJnz = 50,
+    kGuardOpSys = 64,
+    kGuardOpRet = 80,
+};
+
+struct GuardVmState
+{
+    unsigned char data[kGuardVmDataSize];
+    uint32_t locals[kGuardVmLocalCount];
+    uint32_t stack[kGuardVmStackSize];
+    int sp;
+
+    GuardVmState() : sp(0)
+    {
+        std::memset(data, 0, sizeof(data));
+        std::memset(locals, 0, sizeof(locals));
+        std::memset(stack, 0, sizeof(stack));
+    }
+
+    bool Push(uint32_t value)
+    {
+        if (sp >= (int)kGuardVmStackSize)
+        {
+            return false;
+        }
+        stack[sp++] = value;
+        return true;
+    }
+
+    bool Pop(uint32_t &value)
+    {
+        if (sp <= 0)
+        {
+            return false;
+        }
+        value = stack[--sp];
+        return true;
+    }
+};
+
+struct GuardVmCleanup
+{
+    GuardVmState *vm;
+    ~GuardVmCleanup()
+    {
+        if (vm != NULL)
+        {
+            SecureZeroMemory(vm, sizeof(*vm));
+        }
+    }
+};
+
+static unsigned char *GuardVmPtr(GuardVmState *vm, uint32_t address,
+                                 size_t length)
+{
+    if (length > kGuardVmDataSize || (size_t)address > kGuardVmDataSize - length)
+    {
+        return NULL;
+    }
+    return vm->data + address;
+}
+
+static bool GuardVmReadU32(const unsigned char *code, size_t size, size_t &pos,
+                           uint32_t &value)
+{
+    if (pos > size || size - pos < 4)
+    {
+        return false;
+    }
+    value = (uint32_t)code[pos]
+        | ((uint32_t)code[pos + 1] << 8)
+        | ((uint32_t)code[pos + 2] << 16)
+        | ((uint32_t)code[pos + 3] << 24);
+    pos += 4;
+    return true;
+}
+
+static bool GuardHashSha256(const unsigned char *data, ULONG length,
+                            unsigned char key[32])
 {
     std::memset(key, 0, 32);
     CngApi *cng = GetCngApi();
@@ -1893,22 +1990,23 @@ static bool QvmHashSha256(const unsigned char *data, ULONG length,
     return ok;
 }
 
-static intptr_t QvmSystemCalls(vm_t *vm, intptr_t *args)
+static intptr_t GuardSystemCall(GuardVmState *vm, int id,
+                                const uint32_t *args, int argc)
 {
-    const int id = -1 - (int)args[0];
-    QvmCodeBundleJob *job = g_qvm_job;
+    GuardCodeBundleJob *job = g_guard_job;
     switch (id)
     {
-    case -1:
-        return (job != NULL && job->raw != NULL) ? (intptr_t)job->raw->size() : 0;
-    case -2:
+    case 1:
+        return (job != NULL && job->raw != NULL)
+            ? (intptr_t)job->raw->size() : 0;
+    case 2:
     {
-        if (job == NULL || job->raw == NULL)
+        if (job == NULL || job->raw == NULL || argc < 3)
         {
             return 0;
         }
-        const int offset = (int)args[1];
-        const int length = (int)args[3];
+        const int32_t offset = (int32_t)args[1];
+        const int32_t length = (int32_t)args[3];
         if (offset < 0 || length < 0)
         {
             return 0;
@@ -1919,60 +2017,72 @@ static intptr_t QvmSystemCalls(vm_t *vm, intptr_t *args)
         {
             return 0;
         }
-        if (len == 0)
-        {
-            return 1;
-        }
-        if (VM_MemoryRangeValid(args[2], len, vm) != 0)
+        unsigned char *dst = GuardVmPtr(vm, args[2], len);
+        if (dst == NULL)
         {
             return 0;
         }
-        std::memcpy(VM_ArgPtr(args[2], vm), job->raw->data() + off, len);
+        if (len != 0)
+        {
+            std::memcpy(dst, job->raw->data() + off, len);
+        }
         return 1;
     }
-    case -3:
+    case 3:
     {
+        if (argc < 2)
+        {
+            return 0;
+        }
         const char *notice = PACKGO_PROTECTION_NOTICE;
         const size_t length = std::strlen(notice);
-        const int max_length = (int)args[2];
+        const int32_t max_length = (int32_t)args[2];
         if (length == 0 || max_length < 0 || length > (size_t)max_length)
         {
             return 0;
         }
-        if (VM_MemoryRangeValid(args[1], length, vm) != 0)
+        unsigned char *dst = GuardVmPtr(vm, args[1], length);
+        if (dst == NULL)
         {
             return 0;
         }
-        std::memcpy(VM_ArgPtr(args[1], vm), notice, length);
+        std::memcpy(dst, notice, length);
         return (intptr_t)length;
     }
-    case -4:
+    case 4:
     {
-        if (job == NULL)
+        if (job == NULL || argc < 3)
         {
             return 0;
         }
-        const int length = (int)args[2];
-        if (length <= 0 ||
-            VM_MemoryRangeValid(args[1], (size_t)length, vm) != 0 ||
-            VM_MemoryRangeValid(args[3], 32, vm) != 0)
+        const int32_t length = (int32_t)args[2];
+        if (length <= 0)
+        {
+            return 0;
+        }
+        const unsigned char *src = GuardVmPtr(vm, args[1], (size_t)length);
+        unsigned char *dst = GuardVmPtr(vm, args[3], 32);
+        if (src == NULL || dst == NULL)
         {
             return 0;
         }
         unsigned char key[32] = {};
-        if (!QvmHashSha256((const unsigned char *)VM_ArgPtr(args[1], vm),
-                           (ULONG)length, key))
+        if (!GuardHashSha256(src, (ULONG)length, key))
         {
             return 0;
         }
-        std::memcpy(VM_ArgPtr(args[3], vm), key, sizeof(key));
+        std::memcpy(dst, key, sizeof(key));
         SecureZeroMemory(key, sizeof(key));
         return 1;
     }
-    case -5:
+    case 5:
     {
-        if (job == NULL || job->raw == NULL ||
-            VM_MemoryRangeValid(args[1], 32, vm) != 0)
+        if (job == NULL || job->raw == NULL || argc < 2)
+        {
+            return 0;
+        }
+        const unsigned char *key = GuardVmPtr(vm, args[1], 32);
+        if (key == NULL)
         {
             return 0;
         }
@@ -1984,7 +2094,6 @@ static intptr_t QvmSystemCalls(vm_t *vm, intptr_t *args)
             job->error = L"invalid encrypted code bundle size";
             return 0;
         }
-        const unsigned char *key = (const unsigned char *)VM_ArgPtr(args[1], vm);
         CngApi *cng = GetCngApi();
         if (cng == NULL)
         {
@@ -2053,15 +2162,15 @@ static intptr_t QvmSystemCalls(vm_t *vm, intptr_t *args)
         }
         return 1;
     }
-    case -6:
+    case 6:
         return (job != NULL) ? (intptr_t)job->plain.size() : 0;
-    case -7:
+    case 7:
     {
-        if (job == NULL || job->inner == NULL)
+        if (job == NULL || job->inner == NULL || argc < 2)
         {
             return 0;
         }
-        const int algorithm = (int)args[1];
+        const int algorithm = (int32_t)args[1];
         const unsigned int expected_size = (unsigned int)args[2];
         if (algorithm != (int)kCodeBundleAlgorithmXpressHuff)
         {
@@ -2094,9 +2203,10 @@ static intptr_t QvmSystemCalls(vm_t *vm, intptr_t *args)
         }
         return 1;
     }
-    case -8:
-        return (job != NULL && job->inner != NULL) ? (intptr_t)job->inner->size() : 0;
-    case -9:
+    case 8:
+        return (job != NULL && job->inner != NULL)
+            ? (intptr_t)job->inner->size() : 0;
+    case 9:
         if (job == NULL || job->inner == NULL)
         {
             return 0;
@@ -2108,7 +2218,191 @@ static intptr_t QvmSystemCalls(vm_t *vm, intptr_t *args)
     }
 }
 
-static const wchar_t *QvmDecryptError(int code)
+static bool GuardVmRun(const unsigned char *code, size_t size,
+                       uint32_t command, int32_t &result)
+{
+    GuardVmState vm;
+    GuardVmCleanup cleanup;
+    cleanup.vm = &vm;
+    vm.locals[0] = command;
+    size_t pc = 0;
+    int steps = 0;
+    for (;;)
+    {
+        if (++steps > 10000 || pc >= size)
+        {
+            return false;
+        }
+        const unsigned char opcode = code[pc++];
+        switch (opcode)
+        {
+        case kGuardOpPush:
+        {
+            uint32_t value = 0;
+            if (!GuardVmReadU32(code, size, pc, value) || !vm.Push(value))
+            {
+                return false;
+            }
+            break;
+        }
+        case kGuardOpLoad:
+        {
+            if (pc >= size)
+            {
+                return false;
+            }
+            const unsigned char slot = code[pc++];
+            if (slot >= kGuardVmLocalCount || !vm.Push(vm.locals[slot]))
+            {
+                return false;
+            }
+            break;
+        }
+        case kGuardOpStore:
+        {
+            if (pc >= size)
+            {
+                return false;
+            }
+            const unsigned char slot = code[pc++];
+            uint32_t value = 0;
+            if (slot >= kGuardVmLocalCount || !vm.Pop(value))
+            {
+                return false;
+            }
+            vm.locals[slot] = value;
+            break;
+        }
+        case kGuardOpLd32:
+        {
+            uint32_t address = 0;
+            if (!vm.Pop(address) || address > kGuardVmDataSize - 4)
+            {
+                return false;
+            }
+            const uint32_t value = (uint32_t)vm.data[address]
+                | ((uint32_t)vm.data[address + 1] << 8)
+                | ((uint32_t)vm.data[address + 2] << 16)
+                | ((uint32_t)vm.data[address + 3] << 24);
+            if (!vm.Push(value))
+            {
+                return false;
+            }
+            break;
+        }
+        case kGuardOpAdd:
+        case kGuardOpSub:
+        case kGuardOpAnd:
+        case kGuardOpOr:
+        case kGuardOpXor:
+        case kGuardOpShl:
+        case kGuardOpShr:
+        case kGuardOpEq:
+        case kGuardOpNe:
+        case kGuardOpLt:
+        case kGuardOpGt:
+        {
+            uint32_t right = 0;
+            uint32_t left = 0;
+            if (!vm.Pop(right) || !vm.Pop(left))
+            {
+                return false;
+            }
+            uint32_t value = 0;
+            switch (opcode)
+            {
+            case kGuardOpAdd: value = left + right; break;
+            case kGuardOpSub: value = left - right; break;
+            case kGuardOpAnd: value = left & right; break;
+            case kGuardOpOr: value = left | right; break;
+            case kGuardOpXor: value = left ^ right; break;
+            case kGuardOpShl: value = (right >= 32) ? 0 : (left << right); break;
+            case kGuardOpShr: value = (right >= 32) ? 0 : (left >> right); break;
+            case kGuardOpEq: value = (left == right) ? 1 : 0; break;
+            case kGuardOpNe: value = (left != right) ? 1 : 0; break;
+            case kGuardOpLt: value = (left < right) ? 1 : 0; break;
+            case kGuardOpGt: value = (left > right) ? 1 : 0; break;
+            default: break;
+            }
+            if (!vm.Push(value))
+            {
+                return false;
+            }
+            break;
+        }
+        case kGuardOpJmp:
+        case kGuardOpJz:
+        case kGuardOpJnz:
+        {
+            uint32_t rel_bits = 0;
+            if (!GuardVmReadU32(code, size, pc, rel_bits))
+            {
+                return false;
+            }
+            bool take = true;
+            if (opcode == kGuardOpJz || opcode == kGuardOpJnz)
+            {
+                uint32_t condition = 0;
+                if (!vm.Pop(condition))
+                {
+                    return false;
+                }
+                take = (opcode == kGuardOpJz) ? (condition == 0) : (condition != 0);
+            }
+            if (take)
+            {
+                const int64_t target = (int64_t)pc + (int64_t)(int32_t)rel_bits;
+                if (target < 0 || (uint64_t)target >= (uint64_t)size)
+                {
+                    return false;
+                }
+                pc = (size_t)target;
+            }
+            break;
+        }
+        case kGuardOpSys:
+        {
+            if (pc + 2 > size)
+            {
+                return false;
+            }
+            const int id = code[pc++];
+            const int argc = code[pc++];
+            if (argc < 0 || argc > 15 || vm.sp < argc)
+            {
+                return false;
+            }
+            uint32_t args[17] = {};
+            args[0] = (uint32_t)argc;
+            for (int i = 0; i < argc; ++i)
+            {
+                args[i + 1] = vm.stack[vm.sp - argc + i];
+            }
+            vm.sp -= argc;
+            const intptr_t value = GuardSystemCall(&vm, id, args, argc);
+            if (!vm.Push((uint32_t)value))
+            {
+                return false;
+            }
+            break;
+        }
+        case kGuardOpRet:
+        {
+            uint32_t value = 0;
+            if (!vm.Pop(value))
+            {
+                return false;
+            }
+            result = (int32_t)value;
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+}
+
+static const wchar_t *GuardDecryptError(int code)
 {
     switch (code)
     {
@@ -2143,51 +2437,29 @@ bool DecryptCodeBundlePayload(const std::vector<unsigned char> &raw,
                               std::vector<unsigned char> &inner,
                               std::wstring &error)
 {
-    QvmCodeBundleJob job;
+    GuardCodeBundleJob job;
     job.raw = &raw;
     job.inner = &inner;
-    QvmCodeBundleJob *previous = g_qvm_job;
-    const char *previous_fault = g_packgo_qvm_fault;
-    g_qvm_job = &job;
-    g_packgo_qvm_fault = NULL;
-    vm_t vm;
-    std::memset(&vm, 0, sizeof(vm));
-    std::vector<unsigned char> bytecode(kPackGoQvmBytecode,
-                                        kPackGoQvmBytecode + kPackGoQvmBytecodeSize);
-    const bool loaded = VM_Create(&vm, "", bytecode.data(),
-                                  (int)bytecode.size(),
-                                  QvmSystemCalls) == 0;
-    int result = -1;
-    if (loaded)
-    {
-        result = (int)VM_Call(&vm, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        VM_Free(&vm);
-    }
-    g_qvm_job = previous;
-    const char *fault = g_packgo_qvm_fault;
-    g_packgo_qvm_fault = previous_fault;
-    const bool ok = loaded && result == 0;
+    GuardCodeBundleJob *previous = g_guard_job;
+    g_guard_job = &job;
+    int32_t result = -1;
+    const bool ran = GuardVmRun(kPackGoGuardBytecode,
+                                kPackGoGuardBytecodeSize, 1, result);
+    g_guard_job = previous;
+    const bool ok = ran && result == 0;
     if (!ok)
     {
         if (!job.error.empty())
         {
             error = job.error;
         }
-        else if (!loaded)
+        else if (!ran)
         {
-            error = L"cannot initialize code bundle runtime";
-            if (fault != NULL && fault[0] != '\0')
-            {
-                const std::wstring detail = Utf8ToWide(fault);
-                if (!detail.empty())
-                {
-                    error += L": " + detail;
-                }
-            }
+            error = L"cannot load encrypted code bundle";
         }
         else
         {
-            error = QvmDecryptError(result);
+            error = GuardDecryptError(result);
         }
     }
     if (!job.plain.empty())
@@ -2255,11 +2527,11 @@ bool PrepareCodeBundle(const std::wstring &data_dir, std::wstring &error)
     ::SetEnvironmentVariableW(kCodePtrEnv, NULL);
     ::SetEnvironmentVariableW(kCodeSizeEnv, NULL);
     ::SetEnvironmentVariableW(kCodeEventEnv, NULL);
-    const std::wstring code = Join(data_dir, PACKGO_CODE_PATH);
-    if (!FileExists(code))
+    if (!Encrypted())
     {
         return true;
     }
+    const std::wstring code = Join(data_dir, PACKGO_CODE_PATH);
     std::vector<unsigned char> raw;
     if (!ReadCodeBundleFile(code, raw))
     {
@@ -2474,30 +2746,6 @@ void AttachParentConsoleIfNeeded()
 }
 
 
-extern "C" void Com_Error(vmErrorCode_t level, const char *error)
-{
-    (void)level;
-    g_packgo_qvm_fault = error;
-}
-
-extern "C" void *Com_malloc(size_t size, vm_t *vm, vmMallocType_t type)
-{
-    (void)vm;
-    (void)type;
-    return ::HeapAlloc(::GetProcessHeap(), 0, size);
-}
-
-extern "C" void Com_free(void *p, vm_t *vm, vmMallocType_t type)
-{
-    (void)vm;
-    (void)type;
-    if (p != NULL)
-    {
-        ::HeapFree(::GetProcessHeap(), 0, p);
-    }
-}
-
-
 #include "bootstrap_code.h"
 
 
@@ -2595,6 +2843,10 @@ bool PackGo::CheckEnviron(const wchar_t *data_dir)
         packgo::ReportCodeBundleError(code_error);
         return false;
     }
+    if (packgo::Encrypted())
+    {
+        packgo::StartDebuggerGuard();
+    }
 
 
     packgo::SetEnv(L"PACKGO", _packgo);
@@ -2662,9 +2914,9 @@ int PackGo::RunScript(const wchar_t *script)
         return 1;
     }
     _script = (script != NULL) ? script : L"";
-    const bool has_script = !_script.empty() && packgo::FileExists(_script);
-    const bool has_code = packgo::FileExists(packgo::Join(_data, PACKGO_CODE_PATH));
-    if (!has_script && !has_code)
+    const bool has_entry = packgo::Encrypted() ||
+        (!_script.empty() && packgo::FileExists(_script));
+    if (!has_entry)
     {
         Report();
         return 1;
@@ -2755,7 +3007,6 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
         return packgo::RunOnefileParent(exe, info);
     }
 
-    packgo::StartDebuggerGuard();
     PackGo app;
     if (direct_child || spawn_reuse)
     {

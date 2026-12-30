@@ -1,4 +1,5 @@
 include LICENSE
+include third_party/LICENSE.NovaProtect
 include README.md
 include CMakeLists.txt
 include build.bat
