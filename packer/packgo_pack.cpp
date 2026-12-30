@@ -22,7 +22,7 @@
 #include "packgo_icon.h"
 
 #ifndef PACKGO_PACK_VERSION
-#define PACKGO_PACK_VERSION "1.3.0"
+#define PACKGO_PACK_VERSION "1.4.0"
 #endif
 
 namespace {
@@ -417,6 +417,8 @@ void print_usage() {
     printf("  --onefile              pack core into a compressed archive appended\n");
     printf("                         to the exe; extracts to a temp folder on\n");
     printf("                         startup and deletes it on exit\n");
+    printf("  --encrypt              compress and AES-256 encrypt packaged Python\n");
+    printf("                         code into core/.packgo/code.pak\n");
     printf("  --strip                remove metadata, tests, dev folders, PDB\n");
     printf("                         symbols, import libraries and C headers\n");
     printf("  --pyqt5-minimal        copy only the PyQt5/Qt5 files imports need\n");

@@ -54,7 +54,7 @@ add_executable(packgo_pack packer/packgo_pack.cpp packer/packgo_icon.cpp
 target_include_directories(packgo_pack PRIVATE ${CMAKE_CURRENT_BINARY_DIR}
 	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 
-target_link_libraries(PackGo PRIVATE shell32 user32 ole32)
+target_link_libraries(PackGo PRIVATE shell32 user32 ole32 bcrypt)
 target_link_libraries(packgo_pack PRIVATE shell32 user32 advapi32)
 
 if(CMAKE_GENERATOR MATCHES "Visual Studio")

@@ -30,7 +30,7 @@ def execute(command, cwd, env, log, timeout):
                 raise
 
 
-def package(python, name, profile, env, log, onefile=False):
+def package(python, name, profile, env, log, onefile=False, encrypt=False):
     sample = ROOT / 'samples'
     if name == 'single':
         script = sample / 'matrix_app/single_instance.py'
@@ -59,6 +59,8 @@ def package(python, name, profile, env, log, onefile=False):
         cmd = [PACKER, script, '--python', python, '--out', dest, '--name', 'Probe', *flags]
         if onefile:
             cmd.append('--onefile')
+        if encrypt:
+            cmd.append('--encrypt')
         log.write_text(subprocess.list2cmdline(list(map(str, cmd))) + '\n', encoding='utf-8')
         rc = execute(cmd, work, env, log, 180)
         if rc:
@@ -95,13 +97,17 @@ def main():
     parser.add_argument('--apps', nargs='+', choices=ALL + ['frameworks'], default=ALL)
     parser.add_argument('--profiles', nargs='+', choices=['full', 'minimal'], default=['full', 'minimal'])
     parser.add_argument('--onefile', action='store_true')
+    parser.add_argument('--encrypt', action='store_true')
     parser.add_argument('--out', type=Path)
     parser.add_argument('--require-gui', action='store_true', help='fail on missing Qt packages')
     args = parser.parse_args()
     if not PACKER.is_file():
         parser.error('build first: build.bat x64')
     if args.out is None:
-        args.out = ROOT / 'matrix-results' / ('onefile' if args.onefile else 'packaged')
+        folder = 'onefile' if args.onefile else 'packaged'
+        if args.encrypt:
+            folder = 'encrypt-' + folder
+        args.out = ROOT / 'matrix-results' / folder
     args.out.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, PYTHONUSERBASE=str(ROOT / 'build/gui'), PYTHONUTF8='1')
     paths = dict(discover())
@@ -144,7 +150,7 @@ def main():
                     if app in QT and present == '0':
                         row.update(status='fail' if args.require_gui else 'skip', detail='binding not installed')
                     elif row['status'] != 'skip':
-                        row['cases'] = package(python, app, profile, package_env, log, args.onefile)
+                        row['cases'] = package(python, app, profile, package_env, log, args.onefile, args.encrypt)
                         row['status'] = 'pass'
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                     row['detail'] = str(exc)

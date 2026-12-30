@@ -6,30 +6,34 @@
 
 ## 裁剪后的体积与打包速度
 
-**Umi-OCR 仅开启 `--pyside2-minimal`：151.8 MiB，3.97 秒。** 叠加运行时裁剪与 `--strip` 可进一步减少体积，但需要更多时间分析依赖。下表列出本轮通过检查的最小配置，耗时为打包中位数。
+**Ghost-Downloader-3 仅开启 `--pyside6-minimal`：142.0 MiB，4.53 秒。** 叠加运行时裁剪与 `--strip` 可进一步减少体积，但需要更多时间分析依赖。下表列出本轮通过检查的最小配置，耗时为本轮正式测量值。
 
 | 项目 | 裁剪参数 | 裁剪后 | 体积减幅 | 耗时 | 完整包 / 耗时 |
 |---|---|---:|---:|---:|---:|
-| [Umi-OCR 2.1.5](https://github.com/hiroi-sora/Umi-OCR/tree/83173efc4f4453b41223ea96d63d44534bf0505c/UmiOCR-data) | `--pyside2-minimal --strip --runtime-dlls` | **132.0 MiB** | 68.4% | 5.47 秒 | 418.4 MiB / 5.62 秒 |
-| [LabelImg 1.8.6](https://pypi.org/project/labelImg/1.8.6/)（Qt 图像标注） | `--pyqt5-minimal --strip --runtime-dlls` | **48.5 MiB** | 71.9% | 2.18 秒 | 172.8 MiB / 4.47 秒 |
-| [img2pdf 0.6.1](https://pypi.org/project/img2pdf/0.6.1/)（图片转 PDF） | `--strip --runtime-dlls=-tkinter`（仅 CLI） | **40.1 MiB** | 23.8% | 2.38 秒 | 52.7 MiB / 1.92 秒 |
-| [HTTPie 3.2.4](https://pypi.org/project/httpie/3.2.4/)（HTTP 命令行客户端） | `--strip --runtime-dlls` | **30.7 MiB** | 17.7% | 4.58 秒 | 37.3 MiB / 3.21 秒 |
+| [Ghost-Downloader-3 4.7.3](https://github.com/XiaoYouChR/Ghost-Downloader-3/tree/ac5047e553b9839f15816072f0ba463286b96642)（Qt 下载器） | `--pyside6-minimal --strip --runtime-dlls=unicodedata` | **133.2 MiB** | 81.5% | 5.60 秒 | 719.5 MiB / 8.82 秒 |
+| [Umi-OCR 2.1.5](https://github.com/hiroi-sora/Umi-OCR/tree/83173efc4f4453b41223ea96d63d44534bf0505c/UmiOCR-data) | `--pyside2-minimal --strip --runtime-dlls` | **132.1 MiB** | 68.4% | 5.82 秒 | 418.5 MiB / 6.60 秒 |
+| [LabelImg 1.8.6](https://pypi.org/project/labelImg/1.8.6/)（Qt 图像标注） | `--pyqt5-minimal --strip --runtime-dlls` | **48.6 MiB** | 71.9% | 2.37 秒 | 172.9 MiB / 4.65 秒 |
+| [img2pdf 0.6.1](https://pypi.org/project/img2pdf/0.6.1/)（图片转 PDF） | `--strip --runtime-dlls=-tkinter`（仅 CLI） | **40.2 MiB** | 23.7% | 2.47 秒 | 52.7 MiB / 1.95 秒 |
+| [HTTPie 3.2.4](https://pypi.org/project/httpie/3.2.4/)（HTTP 命令行客户端） | `--strip --runtime-dlls` | **30.8 MiB** | 17.6% | 4.99 秒 | 37.4 MiB / 3.41 秒 |
 
-优先速度时，LabelImg 只开 `--pyqt5-minimal` 是 60.8 MiB、1.95 秒；img2pdf 只开 `--strip` 是 52.4 MiB、1.83 秒。
+优先速度时，Ghost-Downloader-3 只开 `--pyside6-minimal` 是 142.0 MiB、4.60 秒；Umi-OCR 只开 `--pyside2-minimal` 是 151.9 MiB、4.16 秒；LabelImg 只开 `--pyqt5-minimal` 是 60.8 MiB、2.04 秒；img2pdf 只开 `--strip` 是 52.4 MiB、1.93 秒。
 
-2026-12-29，Windows 11、Ryzen 5 5600、16 GB 内存、NVMe SSD，CPython 3.10.22 x64，PackGo 1.2.1 Release x64。每组预热 1 次，再串行测 5 次，报告中位数。
+2026-12-30，Windows 11、Ryzen 5 5600、16 GB 内存、NVMe SSD，CPython 3.10.22 / 3.13.16 x64，PackGo 1.4.0 Release x64。每组预热 1 次后正式测量 1 次。
 
 [全部配置和复现步骤](docs/BENCHMARK.md) · [逐轮原始数据](docs/benchmark-optimized.csv) · [测速脚本](tools/benchmark_packaging.py)
 
 ## 与 PyInstaller / Nuitka 对比
 
+2026-12-30 清缓存后以 Ghost-Downloader-3 v4.7.3 单次打包对比，全部结果均通过 `Ghost Downloader` 主窗口验证，Nuitka 的 13 个 FeaturePack 均加载成功。
+
 | 打包器 | 配置 | 体积 | 打包耗时 | 文件数 |
 |---|---|---:|---:|---:|
-| PackGo 1.2.1 | `--strip --runtime-dlls --pyside2-minimal` | **132.0 MiB** | 5.39 秒 | 1299 |
-| PackGo 1.2.1 | `--pyside2-minimal` | 151.8 MiB | **3.84 秒** | 1556 |
-| PackGo 1.2.1 | 完整包 | 418.4 MiB | 5.44 秒 | 3301 |
-| PyInstaller 6.22.3 | `--onedir --windowed` | 294.6 MiB | 85.70 秒 | 2517 |
-| Nuitka 4.4.4 | `--standalone --enable-plugin=pyside2 --windows-console-mode=disable` | 336.5 MiB | 2235.82 秒 | 2279 |
+| PackGo 1.4.0 | `--strip --runtime-dlls=unicodedata --pyside6-minimal` | **133.2 MiB** | 5.46 秒 | 1131 |
+| PackGo 1.4.0 | `--pyside6-minimal` | 142.0 MiB | 4.53 秒 | 1687 |
+| PyInstaller 6.22.3 | `--onedir --windowed --contents-directory .` | 633.1 MiB | 119.79 秒 | 3280 |
+| Nuitka 4.4.4 | `scripts/deploy.py`（`--standalone --plugin-enable=pyside6`） | 151.4 MiB | 1676.83 秒 | 213 |
+
+PackGo `trim` 相比 PyInstaller 打包快 21.9 倍、体积小 79.0%，相比 Nuitka 打包快 307.2 倍、体积小 12.0%；仅 `--pyside6-minimal` 相比 PyInstaller 打包快 26.5 倍、体积小 77.6%，相比 Nuitka 打包快 370.5 倍、体积小 6.2%。原始数据见 [竞品对比 CSV](docs/benchmark-competitors.csv)。
 
 ## 安装
 
@@ -68,6 +72,7 @@ packgo <script.py> [options]
 | `--single-instance` | 同一可执行文件只允许运行一个实例，重复启动时新进程立即退出 |
 | `--force` | 覆盖已存在的输出目录 |
 | `--onefile` | 把 `core` 压缩归档到 exe 末尾，只输出单个 `<name>.exe`；启动时解压到 `%TEMP%\PackGo-*`，退出后自动清理，支持 `--single-instance` 与 `multiprocessing` spawn |
+| `--encrypt` | 把打包的 Python 代码压缩并 AES-256 加密为 `core\.packgo\code.pak`，运行时由启动器派生密钥并在内存中加载；支持 onedir 与 `--onefile` |
 | `-v` / `--verbose` | 输出最终选中的解释器 |
 | `--help` / `--version` | 帮助 / 版本 |
 
@@ -105,6 +110,8 @@ packgo <script.py> [options]
 `<name>.exe` 是启动器副本，`core` 是内容目录，入口脚本复制为 `core\main.py`。
 
 加 `--onefile` 时输出目录只有 `<name>.exe`：运行所需内容以压缩归档附在 exe 末尾，启动时解压到 `%TEMP%\PackGo-*` 后运行，应用退出后清理临时目录。单文件模式下 `sys._MEIPASS` 指向解压后的 `core`，`sys.frozen` 为 `True`。
+
+加 `--encrypt` 时，业务代码与 Python 模块被写入 `core\.packgo\code.pak`（整体压缩后做 AES-256-GCM 加密，密钥为编译期保护提示文本的 SHA-256），运行时只在内存中加载，不在磁盘留下明文 `.py`；打包器与启动器均通过 Windows CNG 计算摘要和加解密。`Scripts\` 与 `--assets` 中的文件保持明文，不纳入代码包。启动器每 2 秒检查 `IsDebuggerPresent()`，检测到调试器时向 stderr、stdout 和 OutputDebugString 输出保护提示并停止检查。`--runtime-dlls` 与 `--encrypt` 同用时自动保留 `ctypes`。
 
 `multiprocessing` 的 spawn 工作进程复用当前解压目录。通过 `sys.executable` 独立重启同一单文件应用时，新实例使用自己的解压目录，启动器会在解压前离开继承的旧实例目录，避免阻塞旧实例清理。Python 应用的工作目录仍是各自的 `core`。若启动其他长期运行的外部程序，请显式指定解压目录之外的 `cwd`，以免占用临时目录。
 

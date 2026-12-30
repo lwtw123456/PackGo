@@ -6,6 +6,7 @@
 #endif
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
 #include <cwchar>
@@ -1592,6 +1593,164 @@ int RunOnefileParent(const std::wstring &exe, const OnefileInfo &info)
     return (int)exit_code;
 }
 
+bool CngOk(NTSTATUS status)
+{
+    return status >= 0;
+}
+
+bool DeriveCodeKeyHex(std::string &hex)
+{
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    std::vector<unsigned char> object;
+    unsigned char digest[32] = {};
+    bool ok = false;
+    NTSTATUS status = ::BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0);
+    if (CngOk(status))
+    {
+        DWORD object_length = 0;
+        DWORD result = 0;
+        status = ::BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH,
+                                     (PUCHAR)&object_length, sizeof(object_length),
+                                     &result, 0);
+        if (CngOk(status) && object_length > 0)
+        {
+            object.resize(object_length);
+            status = ::BCryptCreateHash(alg, &hash, object.data(), object_length, NULL, 0, 0);
+            if (CngOk(status))
+            {
+                const char *notice = PACKGO_PROTECTION_NOTICE;
+                const ULONG length = (ULONG)strlen(notice);
+                status = ::BCryptHashData(hash, (PUCHAR)notice, length, 0);
+                if (CngOk(status))
+                {
+                    status = ::BCryptFinishHash(hash, digest, sizeof(digest), 0);
+                    ok = CngOk(status);
+                }
+            }
+        }
+    }
+    if (hash != NULL)
+    {
+        ::BCryptDestroyHash(hash);
+    }
+    if (alg != NULL)
+    {
+        ::BCryptCloseAlgorithmProvider(alg, 0);
+    }
+    if (!ok)
+    {
+        return false;
+    }
+    static const char digits[] = "0123456789abcdef";
+    hex.clear();
+    hex.reserve(sizeof(digest) * 2);
+    for (size_t i = 0; i < sizeof(digest); ++i)
+    {
+        hex.push_back(digits[(digest[i] >> 4) & 0x0F]);
+        hex.push_back(digits[digest[i] & 0x0F]);
+    }
+    return true;
+}
+
+bool PrepareCodeKey(const std::wstring &data_dir)
+{
+    const std::wstring code = Join(data_dir, PACKGO_CODE_PATH);
+    if (!FileExists(code))
+    {
+        return true;
+    }
+    std::string hex;
+    if (!DeriveCodeKeyHex(hex))
+    {
+        return false;
+    }
+    std::wstring value(hex.begin(), hex.end());
+    SetEnv(L"PACKGO_CODE_KEY", value);
+    return true;
+}
+
+HANDLE g_debugTimer = NULL;
+volatile LONG g_debugNoticeShown = 0;
+
+void WriteProtectionLine(const char *notice, FILE *stream, DWORD std_id)
+{
+    bool wrote = false;
+    if (stream != NULL)
+    {
+        if (fputs(notice, stream) != EOF)
+        {
+            fputc('\n', stream);
+            if (fflush(stream) == 0)
+            {
+                wrote = true;
+            }
+        }
+    }
+    if (!wrote)
+    {
+        HANDLE handle = ::GetStdHandle(std_id);
+        if (handle != NULL && handle != INVALID_HANDLE_VALUE)
+        {
+            std::string line(notice);
+            line += "\n";
+            DWORD written = 0;
+            ::WriteFile(handle, line.data(), (DWORD)line.size(), &written, NULL);
+        }
+    }
+}
+
+VOID CALLBACK DebuggerGuardCallback(PVOID, BOOLEAN)
+{
+    if (::InterlockedCompareExchange(&g_debugNoticeShown, 0, 0) != 0)
+    {
+        return;
+    }
+    if (!::IsDebuggerPresent())
+    {
+        return;
+    }
+    if (::InterlockedCompareExchange(&g_debugNoticeShown, 1, 0) != 0)
+    {
+        return;
+    }
+    const char *notice = PACKGO_PROTECTION_NOTICE;
+    WriteProtectionLine(notice, stderr, STD_ERROR_HANDLE);
+    WriteProtectionLine(notice, stdout, STD_OUTPUT_HANDLE);
+    std::wstring wide = Utf8ToWide(notice);
+    wide += L"\n";
+    ::OutputDebugStringW(wide.c_str());
+    HANDLE timer = (HANDLE)::InterlockedExchangePointer(
+        (PVOID volatile *)&g_debugTimer, NULL);
+    if (timer != NULL)
+    {
+        ::DeleteTimerQueueTimer(NULL, timer, NULL);
+    }
+}
+
+void StartDebuggerGuard()
+{
+    HANDLE timer = NULL;
+    if (!::CreateTimerQueueTimer(&timer, NULL, DebuggerGuardCallback, NULL, 0, 2000, 0))
+    {
+        return;
+    }
+    if (::InterlockedCompareExchangePointer((PVOID volatile *)&g_debugTimer, timer, NULL) != NULL)
+    {
+        ::DeleteTimerQueueTimer(NULL, timer, NULL);
+        return;
+    }
+    if (::InterlockedCompareExchange(&g_debugNoticeShown, 0, 0) != 0)
+    {
+        HANDLE current = (HANDLE)::InterlockedExchangePointer(
+            (PVOID volatile *)&g_debugTimer, NULL);
+        if (current != NULL)
+        {
+            ::DeleteTimerQueueTimer(NULL, current, NULL);
+        }
+    }
+}
+
 void AttachParentConsoleIfNeeded()
 {
 #ifndef PACKGO_CONSOLE
@@ -1700,6 +1859,11 @@ bool PackGo::CheckEnviron(const wchar_t *data_dir)
         Report();
         return false;
     }
+    if (!packgo::PrepareCodeKey(_data))
+    {
+        Report();
+        return false;
+    }
 
 
     packgo::SetEnv(L"PACKGO", _packgo);
@@ -1753,7 +1917,7 @@ void PackGo::Report()
     const wchar_t *message =
         L"PackGo 启动失败。\n\n"
         L"请确认部署目录完整：\n"
-        L"  core\\main.py\n"
+        L"  core\\main.py 或 core\\.packgo\\code.pak\n"
         L"  core\\.runtime\\python3.dll\n"
         L"  core\\site-packages\\";
     ::MessageBoxW(NULL, message, L"PackGo", MB_OK | MB_ICONERROR);
@@ -1767,7 +1931,9 @@ int PackGo::RunScript(const wchar_t *script)
         return 1;
     }
     _script = (script != NULL) ? script : L"";
-    if (_script.empty() || !packgo::FileExists(_script))
+    const bool has_script = !_script.empty() && packgo::FileExists(_script);
+    const bool has_code = packgo::FileExists(packgo::Join(_data, PACKGO_CODE_PATH));
+    if (!has_script && !has_code)
     {
         Report();
         return 1;
@@ -1853,6 +2019,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
         return packgo::RunOnefileParent(exe, info);
     }
 
+    packgo::StartDebuggerGuard();
     PackGo app;
     if (direct_child || spawn_reuse)
     {

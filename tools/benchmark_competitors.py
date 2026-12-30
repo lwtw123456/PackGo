@@ -1,26 +1,24 @@
-"""PackGo / PyInstaller / Nuitka Umi-OCR packaging speed and size benchmark. See docs/BENCHMARK.md."""
+"""PackGo / PyInstaller / Nuitka Ghost-Downloader-3 packaging speed and size benchmark. See docs/BENCHMARK.md."""
 import argparse
 import csv
 import os
 from pathlib import Path
 import statistics
 import subprocess
-import sys
 import time
 
-from benchmark_packaging import BASE, PACKER, smoke, workspace
+from benchmark_packaging import BASE, GHOST, PACKER, find_python, smoke, stage_ghost, workspace
 
 ROOT = Path(__file__).resolve().parents[1]
-DEPS = BASE / 'deps/Python310/site-packages'
+DEPS = BASE / 'deps/Python313/site-packages'
 TOOLS = BASE / 'tools'
-PACKERS = ['packgo-full', 'packgo-trim', 'packgo-qt', 'pyinstaller', 'nuitka']
-DATA = ('qt_res', 'i18n', 'about.json', 'py_src')
+PACKERS = ['packgo-trim', 'packgo-qt', 'pyinstaller', 'nuitka']
+DATA = 'app,features'
 FLAGS = {
-    'packgo-full': '',
-    'packgo-trim': '--strip --runtime-dlls --pyside2-minimal',
-    'packgo-qt': '--pyside2-minimal',
-    'pyinstaller': '--onedir --windowed',
-    'nuitka': '--standalone --enable-plugin=pyside2 --windows-console-mode=disable',
+    'packgo-trim': '--strip --runtime-dlls=unicodedata --pyside6-minimal',
+    'packgo-qt': '--pyside6-minimal',
+    'pyinstaller': '--onedir --windowed --contents-directory .',
+    'nuitka': 'scripts/deploy.py (--standalone --plugin-enable=pyside6)',
 }
 
 
@@ -33,29 +31,23 @@ def environment():
     return env
 
 
-def tool_version(packer, env):
-    if packer.startswith('packgo'):
-        out = subprocess.run([str(PACKER), '--version'], env=env, capture_output=True, text=True, check=True)
-        return out.stdout.strip()
-    folder = TOOLS / ('pyinstaller' if packer == 'pyinstaller' else 'nuitka')
-    extra = dict(env, PYTHONPATH=str(folder))
-    module = 'PyInstaller' if packer == 'pyinstaller' else 'nuitka'
-    out = subprocess.run([sys.executable, '-m', module, '--version'], env=extra,
-                         capture_output=True, text=True, check=True)
-    return out.stdout.splitlines()[0].strip()
-
-
 def package_size(folder):
     files = [p for p in folder.rglob('*') if p.is_file()]
     return len(files), sum(p.stat().st_size for p in files)
 
 
-def check_assets(folder, umi):
-    for rel in ('qt_res/qml/Main.qml', 'i18n', 'about.json'):
-        if not (folder / rel).exists():
+def check_assets(core, packer, ghost):
+    rels = ['app/assets/resources.rcc', 'features/http_pack/pack.py']
+    if packer.startswith('packgo'):
+        rels.extend(['app/platform/_sysio.cp313-win_amd64.pyd', 'site-packages/qfluentwidgets/_rc/resource.rcc'])
+    else:
+        rels.append('qfluentwidgets/_rc/resource.rcc')
+    for rel in rels:
+        if not (core / rel).exists():
             raise RuntimeError('missing asset: ' + rel)
-    if not (umi / 'main.py').is_file():
-        raise RuntimeError('missing Umi-OCR main.py')
+    for rel in ('Ghost-Downloader-3.py', 'app/assets/resources.rcc', 'features'):
+        if not (ghost / rel).exists():
+            raise RuntimeError('missing Ghost-Downloader-3 source: ' + rel)
 
 
 def execute(cmd, cwd, env, logfile):
@@ -70,23 +62,23 @@ def execute(cmd, cwd, env, logfile):
     return seconds
 
 
-def run_packgo(work, umi, profile, env, logfile):
+def run_packgo(work, ghost, profile, env, logfile, python):
+    src = stage_ghost(ghost, work)
     dest = work / 'app'
     flags = {
-        'full': [],
-        'qt': ['--pyside2-minimal'],
-        'trim': ['--strip', '--runtime-dlls', '--pyside2-minimal'],
+        'qt': ['--pyside6-minimal'],
+        'trim': ['--strip', '--runtime-dlls=unicodedata', '--pyside6-minimal'],
     }[profile]
-    cmd = [PACKER, umi / 'main.py', '--python', sys.executable, '--out', dest, '--name', 'Umi-OCR',
-           '--assets', ','.join(DATA), *flags]
+    cmd = [PACKER, src / (GHOST + '.py'), '--python', python, '--out', dest, '--name', GHOST,
+           '--assets', DATA, *flags]
     seconds = execute(cmd, work, env, logfile)
-    exe = dest / 'Umi-OCR.exe'
+    exe = dest / (GHOST + '.exe')
     if not exe.is_file() or not (dest / 'core/main.py').is_file():
         raise RuntimeError('incomplete package')
-    check_assets(dest / 'core', umi)
+    check_assets(dest / 'core', 'packgo', src)
     text = logfile.read_text(encoding='utf-8', errors='replace')
     if profile in ('qt', 'trim'):
-        if 'pyside2-minimal:' not in text:
+        if 'pyside6-minimal:' not in text:
             raise RuntimeError('Qt trimming did not run: ' + str(logfile))
     if profile == 'trim':
         if 'runtime DLL closure (' not in text:
@@ -94,74 +86,92 @@ def run_packgo(work, umi, profile, env, logfile):
         if any(part.endswith('.dist-info') for p in dest.rglob('*') for part in p.parts):
             raise RuntimeError('unstripped metadata')
     files, size = package_size(dest)
-    verified = verify(exe, work, logfile)
+    verified = verify(exe, work, logfile, exe.parent)
     return seconds, files, size, verified
 
 
-def run_pyinstaller(work, umi, env, logfile):
+def run_pyinstaller(work, ghost, env, logfile, python):
+    src = stage_ghost(ghost, work)
     env = dict(env, PYTHONPATH=str(TOOLS / 'pyinstaller'))
     dist = work / 'dist'
-    cmd = [sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean', '--onedir', '--windowed',
-           '--name', 'Umi-OCR', '--distpath', dist, '--workpath', work / 'build', '--specpath', work / 'spec',
-           '--paths', DEPS]
-    for name in DATA:
-        target = '.' if name == 'about.json' else name
-        cmd += ['--add-data', f'{umi / name}{os.pathsep}{target}']
-    cmd.append(umi / 'main.py')
+    cmd = [python, '-m', 'PyInstaller', '--noconfirm', '--clean', '--onedir', '--windowed',
+           '--contents-directory', '.', '--name', GHOST, '--distpath', dist,
+           '--workpath', work / 'build', '--specpath', work / 'spec',
+           '--paths', DEPS, '--paths', src,
+           '--add-data', f'{src / "app/assets"};app/assets',
+           '--add-data', f'{src / "features"};features',
+           '--add-data', f'{DEPS / "qfluentwidgets/_rc/resource.rcc"};qfluentwidgets/_rc',
+           '--collect-all', 'qfluentwidgets', '--collect-all', 'qframelesswindow',
+           '--hidden-import', 'aioftp', '--hidden-import', 'libtorrent', '--hidden-import', 'qrcode',
+           '--copy-metadata', 'aioftp']
+    for path in sorted((src / 'app').rglob('*.py')):
+        if '__pycache__' in path.parts or path.name == '__init__.py':
+            continue
+        dotted = '.'.join(path.relative_to(src).with_suffix('').parts)
+        cmd.extend(['--hidden-import', dotted])
+    cmd.append(src / (GHOST + '.py'))
     seconds = execute(cmd, work, env, logfile)
-    app = dist / 'Umi-OCR'
-    exe = app / 'Umi-OCR.exe'
+    app = dist / GHOST
+    exe = app / (GHOST + '.exe')
     if not exe.is_file():
         raise RuntimeError('incomplete package')
-    check_assets(app / '_internal', umi)
+    check_assets(app, 'pyinstaller', ghost)
     files, size = package_size(app)
-    verified = verify(exe, work, logfile)
+    verified = verify(exe, work, logfile, app)
     return seconds, files, size, verified
 
 
-def run_nuitka(work, umi, env, logfile):
-    env = dict(env, PYTHONPATH=os.pathsep.join([str(TOOLS / 'nuitka'), str(umi / 'py_src/imports')]))
-    dist = work / 'dist'
-    cmd = [sys.executable, '-m', 'nuitka', '--standalone', '--enable-plugin=pyside2',
-           '--windows-console-mode=disable', '--assume-yes-for-downloads',
-           f'--output-dir={dist}', '--output-filename=Umi-OCR.exe',
-           '--include-package=py_src', '--include-module=umi_about', '--include-module=umi_log',
-           '--include-module=call_func', '--include-module=plugin_i18n',
-           f'--include-data-dir={umi / "qt_res"}=qt_res',
-           f'--include-data-dir={umi / "i18n"}=i18n',
-           f'--include-data-files={umi / "about.json"}=about.json',
-           umi / 'main.py']
-    seconds = execute(cmd, work, env, logfile)
-    exes = list(dist.rglob('Umi-OCR.exe'))
+def run_nuitka(work, ghost, env, logfile, python):
+    src = stage_ghost(ghost, work, hints=False)
+    env = dict(env, PYTHONPATH=str(TOOLS / 'nuitka'))
+    deploy = src / 'scripts/deploy.py'
+    if not deploy.is_file():
+        raise RuntimeError('missing Ghost-Downloader-3 deploy script')
+    seconds = execute([python, deploy], src, env, logfile)
+    dist = src / 'dist'
+    exes = list(dist.rglob(GHOST + '.exe'))
     if len(exes) != 1:
         raise RuntimeError('incomplete package: %r' % exes)
     exe = exes[0]
     app = exe.parent
-    check_assets(app, umi)
+    check_assets(app, 'nuitka', ghost)
     files, size = package_size(app)
-    verified = verify(exe, work, logfile)
+    verified = verify(exe, work, logfile, app)
     return seconds, files, size, verified
 
 
-def verify(exe, work, logfile):
+def tool_version(packer, env, python):
+    if packer.startswith('packgo'):
+        out = subprocess.run([str(PACKER), '--version'], env=env, capture_output=True, text=True, check=True)
+        return out.stdout.strip()
+    folder = TOOLS / ('pyinstaller' if packer == 'pyinstaller' else 'nuitka')
+    extra = dict(env, PYTHONPATH=str(folder))
+    module = 'PyInstaller' if packer == 'pyinstaller' else 'nuitka'
+    out = subprocess.run([str(python), '-m', module, '--version'], env=extra,
+                         capture_output=True, text=True, check=True)
+    return out.stdout.splitlines()[0].strip()
+
+
+def verify(exe, work, logfile, cwd=None):
     with logfile.open('ab') as log:
-        return smoke(exe, 'Umi-OCR', work, log)
+        return smoke(exe, GHOST, work, log, cwd=cwd)
 
 
-def run(packer, umi, env, work, out, index):
+def run(packer, ghost, env, work, out, index, python):
     logfile = out / ('%s-%d-%s.log' % (packer, index, work.name))
     if packer.startswith('packgo'):
-        return run_packgo(work, umi, packer.removeprefix('packgo-'), env, logfile)
+        return run_packgo(work, ghost, packer.removeprefix('packgo-'), env, logfile, python)
     if packer == 'pyinstaller':
-        return run_pyinstaller(work, umi, env, logfile)
+        return run_pyinstaller(work, ghost, env, logfile, python)
     if packer == 'nuitka':
-        return run_nuitka(work, umi, env, logfile)
+        return run_nuitka(work, ghost, env, logfile, python)
     raise ValueError(packer)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--umi', type=Path, default=BASE / 'source/UmiOCR-data')
+    ap.add_argument('--ghost', type=Path, default=BASE / 'source/Ghost-Downloader-3')
+    ap.add_argument('--python', type=Path)
     ap.add_argument('--packers', nargs='+', choices=PACKERS, default=PACKERS)
     ap.add_argument('--runs', type=int, default=1)
     ap.add_argument('--warmup', action='store_true')
@@ -169,13 +179,16 @@ def main():
     args = ap.parse_args()
     if args.runs < 1:
         ap.error('--runs must be positive')
-    umi = args.umi.resolve()
-    if not (umi / 'main.py').is_file():
-        ap.error('missing Umi-OCR source: ' + str(umi))
+    ghost = args.ghost.resolve()
+    python = args.python or find_python('3.13')
+    if python is None or not Path(python).is_file():
+        ap.error('Python 3.13 is required; pass --python')
+    if not (ghost / 'Ghost-Downloader-3.py').is_file():
+        ap.error('missing Ghost-Downloader-3 source: ' + str(ghost))
     args.out.mkdir(parents=True, exist_ok=True)
     BASE.mkdir(parents=True, exist_ok=True)
     env = environment()
-    versions = {packer: tool_version(packer, env) for packer in args.packers}
+    versions = {packer: tool_version(packer, env, python) for packer in args.packers}
     rows = {packer: [] for packer in args.packers}
     with (args.out / 'timings.csv').open('w', encoding='utf-8-sig', newline='') as f:
         writer = csv.writer(f)
@@ -183,8 +196,8 @@ def main():
         for index in range(0 if args.warmup else 1, args.runs + 1):
             for packer in args.packers:
                 with workspace() as work:
-                    seconds, files, size, verified = run(packer, umi, env, work, args.out, index)
-                    row = ['Umi-OCR', packer, versions[packer], index, round(seconds, 4), files, size, verified, FLAGS[packer]]
+                    seconds, files, size, verified = run(packer, ghost, env, work, args.out, index, python)
+                    row = [GHOST, packer, versions[packer], index, round(seconds, 4), files, size, verified, FLAGS[packer]]
                     print(*row, flush=True)
                     writer.writerow(row)
                     f.flush()

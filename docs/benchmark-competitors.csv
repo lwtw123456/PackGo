@@ -1,6 +1,5 @@
 project,packer,version,round_zero_is_warmup,seconds,files,bytes,verification,flags
-Umi-OCR,packgo-full,packgo 1.2.1,1,5.4356,3301,438757691,visible: ['Umi-OCR v2.1.5'],
-Umi-OCR,packgo-trim,packgo 1.2.1,1,5.3925,1299,138453738,visible: ['Umi-OCR v2.1.5'],--strip --runtime-dlls --pyside2-minimal
-Umi-OCR,packgo-qt,packgo 1.2.1,1,3.836,1556,159209766,visible: ['Umi-OCR v2.1.5'],--pyside2-minimal
-Umi-OCR,pyinstaller,6.22.3,1,85.6972,2517,308865400,visible: ['Umi-OCR v2.1.5'],--onedir --windowed
-Umi-OCR,nuitka,4.4.4,1,2235.8173,2279,352801493,visible: ['Umi-OCR v2.1.5'],--standalone --enable-plugin=pyside2 --windows-console-mode=disable
+Ghost-Downloader-3,packgo-trim,packgo 1.4.0,1,5.4593,1131,139630739,visible: ['Ghost Downloader'],--strip --runtime-dlls=unicodedata --pyside6-minimal
+Ghost-Downloader-3,packgo-qt,packgo 1.4.0,1,4.5259,1687,148920842,visible: ['Ghost Downloader'],--pyside6-minimal
+Ghost-Downloader-3,pyinstaller,6.22.3,1,119.7902,3280,663821338,visible: ['Ghost Downloader'],--onedir --windowed --contents-directory .
+Ghost-Downloader-3,nuitka,4.4.4,1,1676.8305,213,158736892,visible: ['Ghost Downloader'],scripts/deploy.py (--standalone --plugin-enable=pyside6)
