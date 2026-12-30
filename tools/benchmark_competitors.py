@@ -15,7 +15,7 @@ TOOLS = BASE / 'tools'
 PACKERS = ['packgo-trim', 'packgo-qt', 'pyinstaller', 'nuitka']
 DATA = 'app,features'
 FLAGS = {
-    'packgo-trim': '--strip --runtime-dlls=unicodedata --pyside6-minimal',
+    'packgo-trim': '--runtime-dlls=unicodedata --pyside6-minimal',
     'packgo-qt': '--pyside6-minimal',
     'pyinstaller': '--onedir --windowed --contents-directory .',
     'nuitka': 'scripts/deploy.py (--standalone --plugin-enable=pyside6)',
@@ -67,7 +67,7 @@ def run_packgo(work, ghost, profile, env, logfile, python):
     dest = work / 'app'
     flags = {
         'qt': ['--pyside6-minimal'],
-        'trim': ['--strip', '--runtime-dlls=unicodedata', '--pyside6-minimal'],
+        'trim': ['--runtime-dlls=unicodedata', '--pyside6-minimal'],
     }[profile]
     cmd = [PACKER, src / (GHOST + '.py'), '--python', python, '--out', dest, '--name', GHOST,
            '--assets', DATA, *flags]
@@ -83,8 +83,6 @@ def run_packgo(work, ghost, profile, env, logfile, python):
     if profile == 'trim':
         if 'runtime DLL closure (' not in text:
             raise RuntimeError('missing runtime DLL closure')
-        if any(part.endswith('.dist-info') for p in dest.rglob('*') for part in p.parts):
-            raise RuntimeError('unstripped metadata')
     files, size = package_size(dest)
     verified = verify(exe, work, logfile, exe.parent)
     return seconds, files, size, verified

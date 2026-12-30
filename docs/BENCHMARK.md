@@ -14,7 +14,7 @@
 
 后三者中的 LabelImg、img2pdf、HTTPie 用薄入口调用发行包声明的入口函数。LabelImg 入口在所有配置中显式导入 `PyQt5.QtCore`、`QtGui` 和 `QtWidgets`，否则静态扫描看不到第三方包内部的 Qt 依赖，会回退为完整包。Umi-OCR 的动态路径会产生静态导入警告，因此显式复制整个 `py_src` 及资源目录。
 
-Ghost-Downloader-3 的 `app` 目录是没有 `__init__.py` 的命名空间包，`features` 由 `manifest.toml` 动态加载，因此基准显式复制整个 `app`、`features` 目录；暂存入口脚本只在给 PackGo 打包时插入不可达的静态导入提示（`PySide6.QtXml`、`aioftp`、`libtorrent`、`qrcode`），Nuitka 使用未修改的入口，避免上游 `scripts/deploy.py` 误把这些提示当成主程序依赖而漏加 `--include-module`。Ghost 使用 Python 3.13，依赖快照见 [Ghost 依赖](benchmark-ghost-requirements.txt)。`qfluentwidgets` 懒加载的 `unicodedata` 不在静态图内，Ghost 的 `--runtime-dlls` 配置显式使用 `--runtime-dlls=unicodedata`。`--strip` 会移除 `aioftp` 的 `.dist-info`，使 Ghost 启动时 `ftp_pack` 报告缺少包元数据，虽然主窗口仍可显示并通过验证；因此 `trim` 的 Ghost 数据只反映主窗口可用性，不保证所有功能包完整可用。
+Ghost-Downloader-3 的 `app` 目录是没有 `__init__.py` 的命名空间包，`features` 由 `manifest.toml` 动态加载，因此基准显式复制整个 `app`、`features` 目录；暂存入口脚本只在给 PackGo 打包时插入不可达的静态导入提示（`PySide6.QtXml`、`aioftp`、`libtorrent`、`qrcode`），Nuitka 使用未修改的入口，避免上游 `scripts/deploy.py` 误把这些提示当成主程序依赖而漏加 `--include-module`。Ghost 使用 Python 3.13，依赖快照见 [Ghost 依赖](benchmark-ghost-requirements.txt)。`qfluentwidgets` 懒加载的 `unicodedata` 不在静态图内，Ghost 的 `--runtime-dlls` 配置显式使用 `--runtime-dlls=unicodedata`。基准不使用 `--strip`，避免移除 Ghost 的 `aioftp` 元数据影响 `ftp_pack`。
 
 三个 GUI 仅验证主窗口可见，间隔一秒再次确认后结束测试进程；没有执行识别、保存标注、下载等完整操作。请在独立的交互式 Windows 会话中运行，先关闭已有的 Umi-OCR、Ghost Downloader 和 LabelImg 实例。
 
@@ -45,13 +45,12 @@ py -V:Astral/CPython3.10.22 tools/benchmark_packaging.py --onefile --runs 1
 | `--profiles` | 打包器参数 |
 |---|---|
 | `full` | 默认完整包 |
-| `trim` | `--strip --runtime-dlls`，Umi-OCR 另加 `--pyside2-minimal`，Ghost-Downloader-3 另加 `--pyside6-minimal --runtime-dlls=unicodedata`，LabelImg 另加 `--pyqt5-minimal` |
-| `strip` | 仅 `--strip` |
+| `trim` | `--runtime-dlls`，Umi-OCR 另加 `--pyside2-minimal`，Ghost-Downloader-3 另加 `--pyside6-minimal --runtime-dlls=unicodedata`，LabelImg 另加 `--pyqt5-minimal` |
 | `runtime` | 仅 `--runtime-dlls` |
 | `qt` | 仅对应 Qt 的 `--*-minimal`，跳过非 Qt 项目 |
-| `cli-no-tk` | 仅对 img2pdf 的命令行入口使用 `--strip --runtime-dlls=-tkinter`，检查不含 Tk 扩展及 Tcl 资源 |
+| `cli-no-tk` | 仅对 img2pdf 的命令行入口使用 `--runtime-dlls=-tkinter`，检查不含 Tk 扩展及 Tcl 资源 |
 
-测速脚本检查 Qt 裁剪计划、运行时 DLL 闭包日志，以及 `--strip` 后是否仍有 `.dist-info` 文件。Umi-OCR 使用 Qt 5 动态加载的 ANGLE 渲染库；裁剪时保留这些 DLL，渲染警告弹窗不算主窗口。`--strip` 会移除发行元数据，不能从单项启动检查推断所有插件、版本查询等功能均正常。
+测速脚本检查 Qt 裁剪计划与运行时 DLL 闭包日志。Umi-OCR 使用 Qt 5 动态加载的 ANGLE 渲染库；裁剪时保留这些 DLL，渲染警告弹窗不算主窗口。
 
 ## 对照结果
 
@@ -59,15 +58,15 @@ py -V:Astral/CPython3.10.22 tools/benchmark_packaging.py --onefile --runs 1
 
 | 项目 | 单项裁剪 | 组合裁剪 `trim` | 完整包 `full` |
 |---|---:|---:|---:|
-| Umi-OCR | 151.9 / 4.16 / 1556 | 132.1 / 5.82 / 1299 | 418.5 / 6.60 / 3301 |
-| Ghost-Downloader-3 | 142.0 / 4.60 / 1687 | 133.2 / 5.60 / 1131 | 719.5 / 8.82 / 5265 |
-| LabelImg | 60.8 / 2.04 / 275 | 48.6 / 2.37 / 224 | 172.9 / 4.65 / 2787 |
-| img2pdf | 52.4 / 1.93 / 408 | 50.3 / 3.36 / 1648 | 52.7 / 1.95 / 459 |
-| HTTPie | 36.7 / 3.05 / 1509 | 30.8 / 4.99 / 1486 | 37.4 / 3.41 / 1745 |
+| Umi-OCR | 151.9 / 4.16 / 1556 | 141.0 / 5.85 / 1528 | 418.5 / 6.60 / 3301 |
+| Ghost-Downloader-3 | 142.0 / 4.53 / 1687 | 135.8 / 6.26 / 1664 | 719.5 / 8.82 / 5265 |
+| LabelImg | 60.8 / 2.04 / 275 | 48.6 / 2.43 / 241 | 172.9 / 4.65 / 2787 |
+| img2pdf | 52.4 / 1.93 / 408 | 50.5 / 2.99 / 1699 | 52.7 / 1.95 / 459 |
+| HTTPie | 36.7 / 3.05 / 1509 | 31.5 / 4.64 / 1722 | 37.4 / 3.41 / 1745 |
 
-Ghost-Downloader-3 的组合裁剪 `trim` 为 139,630,739 字节 / 1131 文件，`full` 为 754,428,929 字节 / 5265 文件，仅 `--pyside6-minimal` 为 148,920,842 字节 / 1687 文件。其 `trim` 的 `--strip` 会使 `ftp_pack` 缺少 `aioftp` 元数据，详见上文说明。
+Ghost-Downloader-3 的组合裁剪 `trim` 为 142,416,858 字节 / 1664 文件，`full` 为 754,428,929 字节 / 5265 文件，仅 `--pyside6-minimal` 为 148,920,842 字节 / 1687 文件。
 
-img2pdf 的 `gui()` 函数内部导入 Tk。常规 `trim` 保留这个可选功能，因此包含 Tcl/Tk 资源。仅发布 CLI 时，额外的 `cli-no-tk` 测得 **40.2 MiB / 2.47 秒 / 374 文件**，不计入同参数加速对照。不要对实际需要 Tk 的项目使用此选项。
+img2pdf 的 `gui()` 函数内部导入 Tk。常规 `trim` 保留这个可选功能，因此包含 Tcl/Tk 资源。仅发布 CLI 时，额外的 `cli-no-tk` 测得 **40.5 MiB / 2.38 秒 / 425 文件**，不计入同参数加速对照。不要对实际需要 Tk 的项目使用此选项。
 
 ## 与 PyInstaller / Nuitka 对比
 
@@ -75,12 +74,12 @@ img2pdf 的 `gui()` 函数内部导入 Tk。常规 `trim` 保留这个可选功�
 
 | 打包器 | 配置 | 体积 | 打包耗时 | 文件数 |
 |---|---|---:|---:|---:|
-| PackGo 1.4.0 | `--strip --runtime-dlls=unicodedata --pyside6-minimal` | **133.2 MiB** | 5.46 秒 | 1131 |
+| PackGo 1.4.0 | `--runtime-dlls=unicodedata --pyside6-minimal` | **135.8 MiB** | 6.05 秒 | 1664 |
 | PackGo 1.4.0 | 仅 `--pyside6-minimal` | 142.0 MiB | 4.53 秒 | 1687 |
 | PyInstaller 6.22.3 | `--onedir --windowed --contents-directory .` | 633.1 MiB | 119.79 秒 | 3280 |
 | Nuitka 4.4.4 | `scripts/deploy.py`（`--standalone --plugin-enable=pyside6`） | 151.4 MiB | 1676.83 秒 | 213 |
 
-PackGo `trim` 相比 PyInstaller 打包快 21.9 倍、体积小 79.0%，相比 Nuitka 打包快 307.2 倍、体积小 12.0%。仅 `--pyside6-minimal` 的包相比 PyInstaller 打包快 26.5 倍、体积小 77.6%，相比 Nuitka 打包快 370.5 倍、体积小 6.2%，但比 `trim` 大 6.7%。Nuitka 4.4.4 在清空缓存后需要约 28.0 分钟，脚本已将单次超时设为 7200 秒；重复测量时可用 `--packers` 只选单个打包器，或用 `--warmup` 增加预热轮。
+PackGo `trim` 相比 PyInstaller 打包快 19.8 倍、体积小 78.6%，相比 Nuitka 打包快 277.0 倍、体积小 10.3%。仅 `--pyside6-minimal` 的包相比 PyInstaller 打包快 26.5 倍、体积小 77.6%，相比 Nuitka 打包快 370.5 倍、体积小 6.2%，但比 `trim` 大 4.6%。Nuitka 4.4.4 在清空缓存后需要约 28.0 分钟，脚本已将单次超时设为 7200 秒；重复测量时可用 `--packers` 只选单个打包器，或用 `--warmup` 增加预热轮。
 
 ## 复现（仓库根目录，PowerShell）
 
@@ -99,7 +98,7 @@ git clone --branch v4.7.3 --depth 1 https://github.com/XiaoYouChR/Ghost-Download
 uv pip install --python $py313 --target "$env:PYTHONUSERBASE/Python313/site-packages" -r docs/benchmark-ghost-requirements.txt
 uv pip install --python $py313 --target "$env:PYTHONUSERBASE/Python313/site-packages" psutil==7.2.2 pillow==12.3.0
 & $py313 build/bench/source/Ghost-Downloader-3/scripts/build_sysio.py
-& $py tools/benchmark_packaging.py --runs 1 --profiles trim full qt strip runtime cli-no-tk --out matrix-results/matrix-20261230
+& $py tools/benchmark_packaging.py --runs 1 --profiles trim full qt runtime cli-no-tk --out matrix-results/matrix-20261230
 uv pip install --python $py313 --target build/bench/tools/pyinstaller "pyinstaller==6.22.3"
 uv pip install --python $py313 --target build/bench/tools/nuitka "nuitka==4.4.4"
 Remove-Item -Recurse -Force "$env:LOCALAPPDATA\pyinstaller", "$env:LOCALAPPDATA\Nuitka" -ErrorAction SilentlyContinue

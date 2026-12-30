@@ -254,15 +254,13 @@ def workspace():
 
 
 QT = {'Umi-OCR': '--pyside2-minimal', GHOST: '--pyside6-minimal', 'LabelImg': '--pyqt5-minimal'}
-PROFILES = ['full', 'trim', 'strip', 'runtime', 'qt', 'cli-no-tk']
+PROFILES = ['full', 'trim', 'runtime', 'qt', 'cli-no-tk']
 
 
 def options(name, profile):
     if profile == 'cli-no-tk':
-        return ['--strip', '--runtime-dlls=-tkinter']
+        return ['--runtime-dlls=-tkinter']
     flags = []
-    if profile in ('strip', 'trim'):
-        flags.append('--strip')
     if profile in ('qt', 'trim') and name in QT:
         flags.append(QT[name])
     if profile in ('runtime', 'trim'):
@@ -350,8 +348,6 @@ def run(name, profile, index, umi, ghost, ghost_python, out, onefile=False, encr
                 raise RuntimeError('unexpected Tk resources')
             if any(f.startswith('--runtime-dlls') for f in flags) and 'runtime DLL closure (' not in text:
                 raise RuntimeError('missing runtime DLL closure')
-            if '--strip' in flags and any(part.endswith('.dist-info') for p in paths for part in p.parts):
-                raise RuntimeError('unstripped metadata')
             metrics = {} if onefile else None
             verified = smoke(exe, name, work, log, onefile, metrics,
                              cwd=exe.parent if name == GHOST else None)
