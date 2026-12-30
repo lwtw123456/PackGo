@@ -64,7 +64,7 @@ packgo <script.py> [options]
 
 | 参数 | 说明 |
 | --- | --- |
-| `--python PATH` | 运行时来源的 Python 解释器或安装目录；默认依次用 `PACKGO_PYTHON`、PATH 上的 `python`、`.py` 文件关联的解释器。须指向完整安装（含 `python3.dll`、`DLLs`、`Lib`），venv/uv 根目录不行 |
+| `--python PATH` | 运行时与依赖来源的 Python 解释器、安装目录或虚拟环境目录（venv/uv；可直接传 `.venv` 或 `.venv\Scripts\python.exe`）。默认依次用 `PACKGO_PYTHON`、PATH 上的 `python`、`.py` 文件关联的解释器。虚拟环境只需提供第三方依赖，解释器运行时与标准库自动取自其基础 Python 安装 |
 | `--out DIR` | 输出目录，默认是脚本同目录下的 `<脚本名>\` |
 | `--name NAME` | 项目名和 exe 名，默认脚本文件名 |
 | `--icon PATH` | exe 图标；支持 `.ico` 及 PNG/JPEG/BMP/TGA/GIF，不传则不带图标 |

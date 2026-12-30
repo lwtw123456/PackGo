@@ -2189,8 +2189,9 @@ class Environment(object):
         self.site_dirs = site_dirs
         self.launcher = launcher
         self.prefix = sys.prefix
-        self.stdlib = sysconfig.get_paths().get("stdlib") or os.path.join(self.prefix, "Lib")
-        self.dll_dir = os.path.join(self.prefix, "DLLs")
+        self.runtime_prefix = getattr(sys, "base_prefix", sys.prefix) or sys.prefix
+        self.stdlib = sysconfig.get_paths().get("stdlib") or os.path.join(self.runtime_prefix, "Lib")
+        self.dll_dir = os.path.join(self.runtime_prefix, "DLLs")
         self.scripts_dir = os.path.join(self.prefix, "Scripts")
         self.version_tag = "%d%d" % (sys.version_info[0], sys.version_info[1])
         self.builtins = set(sys.builtin_module_names)
@@ -2423,7 +2424,7 @@ def _tree_entries(src, skip_top, skip_any, skip_file):
 
 
 def _build_stdlib_zip_data(env):
-    lib = os.path.join(env.prefix, "Lib")
+    lib = env.stdlib
     archive_name = "python%s.zip" % env.version_tag
     count = 0
     try:
@@ -2488,7 +2489,7 @@ def discover_runtime_roots(env, main_script, extra_spec="", asset_sources=()):
             if os.path.isabs(raw):
                 found = raw if os.path.isfile(raw) else None
             else:
-                for base in (env.prefix, env.dll_dir):
+                for base in (env.runtime_prefix, env.dll_dir):
                     candidate = os.path.join(base, raw)
                     if os.path.isfile(candidate):
                         found = candidate
@@ -2563,13 +2564,13 @@ def build_runtime_plan(env, roots):
     items = split_runtime_spec(roots) if isinstance(roots, str) else list(roots)
 
     candidates = {}
-    for base, prefix in ((env.prefix, ""), (env.dll_dir, "DLLs")):
+    for base, prefix in ((env.runtime_prefix, ""), (env.dll_dir, "DLLs")):
         if not os.path.isdir(base):
             continue
         for name in os.listdir(base):
             lower = name.lower()
             is_runtime = lower.endswith((".dll", ".pyd"))
-            if base == env.prefix and lower in ("python.exe", "pythonw.exe"):
+            if base == env.runtime_prefix and lower in ("python.exe", "pythonw.exe"):
                 is_runtime = True
             if not is_runtime:
                 continue
@@ -2585,7 +2586,7 @@ def build_runtime_plan(env, roots):
             found = raw if os.path.isfile(raw) else None
         else:
             found = None
-            for base in (env.prefix, env.dll_dir):
+            for base in (env.runtime_prefix, env.dll_dir):
                 for suffix in ("", ".dll", ".pyd", ".exe"):
                     candidate = os.path.join(base, raw + suffix)
                     if os.path.isfile(candidate):
@@ -2643,21 +2644,21 @@ def copy_runtime(env, payload, need_tk, runtime_plan=None):
     payload.ensure_dir(".runtime/DLLs")
     if runtime_plan is None:
         batch = []
-        for name in sorted(os.listdir(env.prefix)):
+        for name in sorted(os.listdir(env.runtime_prefix)):
             lower = name.lower()
             if lower in ("python.exe", "pythonw.exe") or lower.endswith(".dll"):
-                source = os.path.join(env.prefix, name)
+                source = os.path.join(env.runtime_prefix, name)
                 if os.path.isfile(source):
                     batch.append((source, ".runtime/" + name))
         payload.add_batch(batch)
-        copy_tree_payload(payload, os.path.join(env.prefix, "DLLs"),
+        copy_tree_payload(payload, os.path.join(env.runtime_prefix, "DLLs"),
                           ".runtime/DLLs")
     else:
         log("  + runtime DLL closure (%d files)" % len(runtime_plan["files"]))
         payload.add_batch((path, ".runtime/" + rel)
                           for path, rel in sorted(runtime_plan['files'].items()))
     stdlib_zip = build_stdlib_zip(env, payload)
-    tcl = os.path.join(env.prefix, "tcl")
+    tcl = os.path.join(env.runtime_prefix, "tcl")
     need_tcl = need_tk or bool(runtime_plan and runtime_plan.get("tcl"))
     if need_tcl and os.path.isdir(tcl):
         copy_tree_payload(payload, tcl, ".runtime/tcl")

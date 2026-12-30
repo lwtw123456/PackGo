@@ -22,7 +22,7 @@
 #include "packgo_icon.h"
 
 #ifndef PACKGO_PACK_VERSION
-#define PACKGO_PACK_VERSION "1.4.0"
+#define PACKGO_PACK_VERSION "1.4.1"
 #endif
 
 namespace {
@@ -252,22 +252,31 @@ std::wstring python_from_association() {
     return exe;
 }
 
+std::wstring resolve_python_path(const std::wstring &candidate) {
+    if (candidate.empty()) return std::wstring();
+    if (file_exists(candidate)) return candidate;
+    if (!dir_exists(candidate)) return std::wstring();
+    std::wstring exe = join_path(candidate, L"python.exe");
+    if (file_exists(exe)) return exe;
+    exe = join_path(join_path(candidate, L"Scripts"), L"python.exe");
+    if (file_exists(exe)) return exe;
+    return std::wstring();
+}
+
 std::wstring choose_python(const std::wstring &forced, bool verbose) {
     if (!forced.empty()) {
-        std::wstring full = forced;
-        if (!file_exists(full) && dir_exists(full)) full = join_path(full, L"python.exe");
-        if (!file_exists(full)) {
+        std::wstring full = resolve_python_path(forced);
+        if (full.empty()) {
             report_error(L"--python not found: " + forced);
             return std::wstring();
         }
         return full;
     }
-    wchar_t env_value[MAX_PATH * 2];
+    wchar_t env_value[32768];
     if (GetEnvironmentVariableW(L"PACKGO_PYTHON", env_value,
                                 static_cast<DWORD>(sizeof(env_value) / sizeof(env_value[0]))) > 0) {
-        std::wstring full = env_value;
-        if (!file_exists(full) && dir_exists(full)) full = join_path(full, L"python.exe");
-        if (file_exists(full)) return full;
+        std::wstring full = resolve_python_path(env_value);
+        if (!full.empty()) return full;
     }
 
     std::wstring python = python_on_path();
@@ -396,11 +405,12 @@ bool set_single_instance(const std::wstring &exe_path, std::wstring &message) {
 
 void print_usage() {
     printf("packgo %s\n", PACKGO_PACK_VERSION);
-    printf("Build a self-contained PackGo project from a system Python.\n\n");
+    printf("Build a self-contained PackGo project from a Python installation or venv.\n\n");
     printf("usage: packgo [options] <script.py> [packer options]\n\n");
     printf("options:\n");
-    printf("  --python <python.exe>  interpreter to copy from (default: the one\n");
-    printf("                         `python` resolves to on PATH)\n");
+    printf("  --python <path>        python.exe, Python install directory, or\n");
+    printf("                         venv/uv directory to copy from (default:\n");
+    printf("                         the one `python` resolves to on PATH)\n");
     printf("  -v, --verbose          show which interpreter was picked\n");
     printf("  --help                 show this help\n");
     printf("  --version              print version\n\n");
