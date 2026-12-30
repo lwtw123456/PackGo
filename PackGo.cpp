@@ -1908,6 +1908,19 @@ struct GuardVmCleanup
     }
 };
 
+struct GuardCodeCleanup
+{
+    unsigned char *code;
+    size_t size;
+    ~GuardCodeCleanup()
+    {
+        if (code != NULL && size != 0)
+        {
+            SecureZeroMemory(code, size);
+        }
+    }
+};
+
 static unsigned char *GuardVmPtr(GuardVmState *vm, uint32_t address,
                                  size_t length)
 {
@@ -2218,9 +2231,24 @@ static intptr_t GuardSystemCall(GuardVmState *vm, int id,
     }
 }
 
-static bool GuardVmRun(const unsigned char *code, size_t size,
-                       uint32_t command, int32_t &result)
+static bool GuardVmRun(const unsigned char *encrypted_code, size_t size,
+                       uint32_t seed, uint32_t command, int32_t &result)
 {
+    if (size == 0)
+    {
+        return false;
+    }
+    std::vector<unsigned char> decoded(size);
+    GuardCodeCleanup code_cleanup = {decoded.data(), decoded.size()};
+    uint32_t state = seed;
+    for (size_t i = 0; i < size; ++i)
+    {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        decoded[i] = (unsigned char)(encrypted_code[i] ^ (unsigned char)state);
+    }
+    const unsigned char *code = decoded.data();
     GuardVmState vm;
     GuardVmCleanup cleanup;
     cleanup.vm = &vm;
@@ -2444,7 +2472,8 @@ bool DecryptCodeBundlePayload(const std::vector<unsigned char> &raw,
     g_guard_job = &job;
     int32_t result = -1;
     const bool ran = GuardVmRun(kPackGoGuardBytecode,
-                                kPackGoGuardBytecodeSize, 1, result);
+                                kPackGoGuardBytecodeSize,
+                                kPackGoGuardBytecodeSeed, 1, result);
     g_guard_job = previous;
     const bool ok = ran && result == 0;
     if (!ok)

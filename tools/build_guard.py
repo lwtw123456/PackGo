@@ -37,6 +37,8 @@ ERR_DECOMPRESS = 9
 ERR_DECOMPRESS_SIZE = 10
 ERR_RAW_COPY = 11
 
+GUARD_BYTECODE_SEED = 0x5A17C9E3
+
 HEADER = 0
 NOTICE = 64
 KEY = 832
@@ -274,7 +276,19 @@ def build_program():
     return a.finish()
 
 
-def render_header(data):
+def encode_bytecode(data, seed):
+    state = seed & 0xFFFFFFFF
+    encoded = bytearray()
+    for byte in data:
+        state ^= (state << 13) & 0xFFFFFFFF
+        state ^= state >> 17
+        state ^= (state << 5) & 0xFFFFFFFF
+        state &= 0xFFFFFFFF
+        encoded.append(byte ^ (state & 0xFF))
+    return bytes(encoded)
+
+
+def render_header(data, seed):
     lines = []
     for offset in range(0, len(data), 16):
         chunk = data[offset:offset + 16]
@@ -289,19 +303,22 @@ def render_header(data):
         + '\n'.join(lines) + '\n'
         '};\n'
         'static const unsigned int kPackGoGuardBytecodeSize = %d;\n'
+        'static const unsigned int kPackGoGuardBytecodeSeed = 0x%08xu;\n'
         '}\n'
         '\n'
         '#endif\n'
-    ) % len(data)
+    ) % (len(data), seed & 0xFFFFFFFF)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
-    data = build_program()
+    plain = build_program()
+    data = encode_bytecode(plain, GUARD_BYTECODE_SEED)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(render_header(data), encoding='ascii', newline='\n')
+    args.out.write_text(render_header(data, GUARD_BYTECODE_SEED),
+                        encoding='ascii', newline='\n')
     print('guard bytecode: %d bytes' % len(data))
     return 0
 

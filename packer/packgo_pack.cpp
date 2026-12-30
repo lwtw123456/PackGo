@@ -22,7 +22,7 @@
 #include "packgo_icon.h"
 
 #ifndef PACKGO_PACK_VERSION
-#define PACKGO_PACK_VERSION "1.5.2"
+#define PACKGO_PACK_VERSION "1.5.3"
 #endif
 
 namespace {
@@ -317,7 +317,7 @@ int run_core(const std::wstring &python, const std::vector<std::wstring> &forwar
         si.hStdOutput = GetStdHandle(STD_ERROR_HANDLE);
     }
 
-    std::wstring command = quote(python) + L" -";
+    std::wstring command = quote(python) + L" -I -";
     for (const auto &arg : forward) command += L" " + quote(arg);
 
 

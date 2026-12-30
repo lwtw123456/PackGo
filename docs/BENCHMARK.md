@@ -37,7 +37,7 @@ py -V:Astral/CPython3.10.22 tools/benchmark_packaging.py --onefile --runs 1
 
 ## 方法
 
-- 2026-12-30，Windows 11 专业版 10.0.26300，AMD Ryzen 5 5600（6 核 12 线程），16 GB 内存，Colorful CN600 1TB PRO NVMe。源文件和输出均在 C 盘。非 Ghost 项目使用 CPython 3.10.22 x64，Ghost-Downloader-3 使用 CPython 3.13.16 x64，Visual Studio 2022 Release x64，PackGo 1.4.0 Release x64。矩阵测量未清空系统文件缓存；竞品对比在运行前清空了 `%LOCALAPPDATA%\pyinstaller` 与 `%LOCALAPPDATA%\Nuitka`。
+- 2026-12-31，Windows 11 专业版 10.0.26300，AMD Ryzen 5 5600（6 核 12 线程），16 GB 内存，Colorful CN600 1TB PRO NVMe。源文件和输出均在 C 盘。非 Ghost 项目使用 CPython 3.10.22 x64，Ghost-Downloader-3 使用 CPython 3.13.16 x64，Visual Studio 2022 Release x64，PackGo 1.5.3 Release x64。矩阵测量未清空系统文件缓存；竞品对比在运行前清空了 `%LOCALAPPDATA%\pyinstaller` 与 `%LOCALAPPDATA%\Nuitka`。
 - 本轮矩阵为 1 轮预热 + 1 轮正式测量（`--runs 1`），每次使用新的临时目录；各项目先跑 `trim` 再跑 `full`，随后测适用的 `qt`、`strip`、`runtime` 和 `cli-no-tk`。历史 2026-12-29 数据为 5 轮中位数、PackGo 1.2.1，不与本轮单轮数据混用。
 - 用 `time.perf_counter()` 计量从创建 `packgo_pack.exe` 进程前到该进程退出后的墙钟时间，含解释器启动、依赖分析、文件复制与生成启动器。排除下载、环境准备、编译 PackGo、生成薄入口、统计体积、运行验证和清理。打包和验证任何一步失败都会停止该次基准，不剔除慢样本。
 - 体积为应用首次启动前所有文件的字节数之和，1 MiB = 1,048,576 字节。表内耗时为本轮正式轮数据；减幅按原始字节数计算，不能据此推断冷缓存耗时或其他机器上的表现。
@@ -58,28 +58,28 @@ py -V:Astral/CPython3.10.22 tools/benchmark_packaging.py --onefile --runs 1
 
 | 项目 | 单项裁剪 | 组合裁剪 `trim` | 完整包 `full` |
 |---|---:|---:|---:|
-| Umi-OCR | 151.9 / 3.99 / 1556 | 141.0 / 5.85 / 1528 | 418.5 / 5.47 / 3301 |
-| Ghost-Downloader-3 | 142.0 / 4.52 / 1687 | 135.8 / 6.26 / 1664 | 719.5 / 7.77 / 5265 |
-| LabelImg | 60.8 / 2.04 / 275 | 48.6 / 2.43 / 241 | 172.9 / 4.65 / 2787 |
-| img2pdf | 50.5 / 3.15 / 1699 | 50.5 / 2.99 / 1699 | 52.7 / 1.95 / 459 |
-| HTTPie | 31.5 / 4.96 / 1722 | 31.5 / 4.64 / 1722 | 37.4 / 3.41 / 1745 |
+| Umi-OCR | 152.4 / 3.33 / 1569 | 141.5 / 4.89 / 1541 | 418.5 / 4.00 / 3301 |
+| Ghost-Downloader-3 | 142.5 / 3.79 / 1709 | 136.3 / 5.01 / 1686 | 719.5 / 5.65 / 5265 |
+| LabelImg | 61.2 / 1.76 / 295 | 49.0 / 2.46 / 261 | 172.9 / 2.86 / 2787 |
+| img2pdf | 46.3 / 2.33 / 582 | 46.3 / 2.30 / 582 | 52.8 / 1.70 / 459 |
+| HTTPie | 31.5 / 4.57 / 1722 | 31.5 / 4.46 / 1722 | 37.4 / 2.92 / 1745 |
 
-Ghost-Downloader-3 的组合裁剪 `trim` 为 142,416,858 字节 / 1664 文件，`full` 为 754,428,929 字节 / 5265 文件，仅 `--pyside6-minimal` 为 148,920,842 字节 / 1687 文件。
+Ghost-Downloader-3 的组合裁剪 `trim` 为 142,917,680 字节 / 1686 文件，`full` 为 754,487,809 字节 / 5265 文件，仅 `--pyside6-minimal` 为 149,421,664 字节 / 1709 文件。
 
-img2pdf 的 `gui()` 函数内部导入 Tk。常规 `trim` 保留这个可选功能，因此包含 Tcl/Tk 资源。仅发布 CLI 时，额外的 `cli-no-tk` 测得 **40.5 MiB / 2.38 秒 / 425 文件**，不计入同参数加速对照。不要对实际需要 Tk 的项目使用此选项。
+img2pdf 的 `gui()` 函数内部导入 Tk。常规 `trim` 保留这个可选功能，因此包含 Tcl/Tk 资源。仅发布 CLI 时，额外的 `cli-no-tk` 测得 **40.2 MiB / 2.27 秒 / 423 文件**，不计入同参数加速对照。不要对实际需要 Tk 的项目使用此选项。
 
 ## 与 PyInstaller / Nuitka 对比
 
-2026-12-30 清缓存后重跑，同一台机器与同一份 Ghost-Downloader-3 v4.7.3 源码和 Python 3.13.16 依赖，完整单次打包（无预热）对照。运行前已删除 `%LOCALAPPDATA%\pyinstaller` 与 `%LOCALAPPDATA%\Nuitka` 缓存。体积为首次启动前产物总字节数，所有结果均通过 `Ghost Downloader` 主窗口验证；Nuitka 的 13 个 FeaturePack 全部加载成功。原始数据见 [竞品对比 CSV](benchmark-competitors.csv)，脚本见 [benchmark_competitors.py](../tools/benchmark_competitors.py)。
+2026-12-31 清缓存后重跑，同一台机器与同一份 Ghost-Downloader-3 v4.7.3 源码和 Python 3.13.16 依赖，完整打包（无预热）对照：PackGo 与 PyInstaller 连续测量 5 次取中位数（PyInstaller 每轮均带 `--clean`），Nuitka 为清空缓存后的单次测量。运行前已删除 `%LOCALAPPDATA%\pyinstaller` 与 `%LOCALAPPDATA%\Nuitka` 缓存。体积为首次启动前产物总字节数，所有结果均通过 `Ghost Downloader` 主窗口验证；Nuitka 的 13 个 FeaturePack 全部加载成功。原始数据见 [竞品对比 CSV](benchmark-competitors.csv)，脚本见 [benchmark_competitors.py](../tools/benchmark_competitors.py)。
 
 | 打包器 | 配置 | 体积 | 打包耗时 | 文件数 |
 |---|---|---:|---:|---:|
-| PackGo 1.4.0 | `--runtime-dlls=unicodedata --pyside6-minimal` | **135.8 MiB** | 6.05 秒 | 1664 |
-| PackGo 1.4.0 | 仅 `--pyside6-minimal` | 142.0 MiB | 4.53 秒 | 1687 |
-| PyInstaller 6.22.3 | `--onedir --windowed --contents-directory .` | 633.1 MiB | 119.79 秒 | 3280 |
-| Nuitka 4.4.4 | `scripts/deploy.py`（`--standalone --plugin-enable=pyside6`） | 151.4 MiB | 1676.83 秒 | 213 |
+| PackGo 1.5.3 | `--runtime-dlls=unicodedata --pyside6-minimal` | **136.3 MiB** | 5.00 秒 | 1686 |
+| PackGo 1.5.3 | 仅 `--pyside6-minimal` | 142.5 MiB | 3.98 秒 | 1709 |
+| PyInstaller 6.22.3 | `--onedir --windowed --contents-directory .` | 633.1 MiB | 87.17 秒 | 3280 |
+| Nuitka 4.4.4 | `scripts/deploy.py`（`--standalone --plugin-enable=pyside6`） | 151.4 MiB | 1772.04 秒 | 213 |
 
-PackGo `trim` 相比 PyInstaller 打包快 19.8 倍、体积小 78.6%，相比 Nuitka 打包快 277.0 倍、体积小 10.3%。仅 `--pyside6-minimal` 的包相比 PyInstaller 打包快 26.5 倍、体积小 77.6%，相比 Nuitka 打包快 370.5 倍、体积小 6.2%，但比 `trim` 大 4.6%。Nuitka 4.4.4 在清空缓存后需要约 28.0 分钟，脚本已将单次超时设为 7200 秒；重复测量时可用 `--packers` 只选单个打包器，或用 `--warmup` 增加预热轮。
+PackGo `trim` 相比 PyInstaller 打包快 17.4 倍、体积小 78.5%，相比 Nuitka 打包快 354.6 倍、体积小 10.0%。仅 `--pyside6-minimal` 的包相比 PyInstaller 打包快 21.9 倍、体积小 77.5%，相比 Nuitka 打包快 445.6 倍、体积小 5.9%，但比 `trim` 大 4.6%。Nuitka 4.4.4 在清空缓存后需要约 29.5 分钟，脚本已将单次超时设为 7200 秒；重复测量时可用 `--packers` 只选单个打包器，或用 `--warmup` 增加预热轮。
 
 ## 复现（仓库根目录，PowerShell）
 

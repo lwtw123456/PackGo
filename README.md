@@ -6,34 +6,34 @@
 
 ## 裁剪后的体积与打包速度
 
-**Ghost-Downloader-3 仅开启 `--pyside6-minimal`：142.0 MiB，4.52 秒。** 叠加运行时 DLL 裁剪可进一步减少体积，但需要更多时间分析依赖。下表列出本轮通过检查的最小配置，耗时为本轮正式测量值。
+**Ghost-Downloader-3 仅开启 `--pyside6-minimal`：142.5 MiB，3.79 秒。** 叠加运行时 DLL 裁剪可进一步减少体积，但需要更多时间分析依赖。下表列出本轮通过检查的最小配置，耗时为本轮正式测量值。
 
 | 项目 | 裁剪参数 | 裁剪后 | 体积减幅 | 耗时 | 完整包 / 耗时 |
 |---|---|---:|---:|---:|---:|
-| [Ghost-Downloader-3 4.7.3](https://github.com/XiaoYouChR/Ghost-Downloader-3/tree/ac5047e553b9839f15816072f0ba463286b96642)（Qt 下载器） | `--pyside6-minimal --runtime-dlls=unicodedata` | **135.8 MiB** | 81.1% | 6.26 秒 | 719.5 MiB / 7.77 秒 |
-| [Umi-OCR 2.1.5](https://github.com/hiroi-sora/Umi-OCR/tree/83173efc4f4453b41223ea96d63d44534bf0505c/UmiOCR-data) | `--pyside2-minimal --runtime-dlls` | **141.0 MiB** | 66.3% | 5.85 秒 | 418.5 MiB / 5.47 秒 |
-| [LabelImg 1.8.6](https://pypi.org/project/labelImg/1.8.6/)（Qt 图像标注） | `--pyqt5-minimal --runtime-dlls` | **48.6 MiB** | 71.9% | 2.43 秒 | 172.9 MiB / 4.65 秒 |
-| [img2pdf 0.6.1](https://pypi.org/project/img2pdf/0.6.1/)（图片转 PDF） | `--runtime-dlls=-tkinter`（仅 CLI） | **40.5 MiB** | 23.2% | 2.38 秒 | 52.7 MiB / 1.95 秒 |
-| [HTTPie 3.2.4](https://pypi.org/project/httpie/3.2.4/)（HTTP 命令行客户端） | `--runtime-dlls` | **31.5 MiB** | 15.8% | 4.64 秒 | 37.4 MiB / 3.41 秒 |
+| [Ghost-Downloader-3 4.7.3](https://github.com/XiaoYouChR/Ghost-Downloader-3/tree/ac5047e553b9839f15816072f0ba463286b96642)（Qt 下载器） | `--pyside6-minimal --runtime-dlls=unicodedata` | **136.3 MiB** | 81.1% | 5.01 秒 | 719.5 MiB / 5.65 秒 |
+| [Umi-OCR 2.1.5](https://github.com/hiroi-sora/Umi-OCR/tree/83173efc4f4453b41223ea96d63d44534bf0505c/UmiOCR-data) | `--pyside2-minimal --runtime-dlls` | **141.5 MiB** | 66.2% | 4.89 秒 | 418.5 MiB / 4.00 秒 |
+| [LabelImg 1.8.6](https://pypi.org/project/labelImg/1.8.6/)（Qt 图像标注） | `--pyqt5-minimal --runtime-dlls` | **49.0 MiB** | 71.7% | 2.46 秒 | 172.9 MiB / 2.86 秒 |
+| [img2pdf 0.6.1](https://pypi.org/project/img2pdf/0.6.1/)（图片转 PDF） | `--runtime-dlls=-tkinter`（仅 CLI） | **40.2 MiB** | 23.8% | 2.27 秒 | 52.8 MiB / 1.70 秒 |
+| [HTTPie 3.2.4](https://pypi.org/project/httpie/3.2.4/)（HTTP 命令行客户端） | `--runtime-dlls` | **31.5 MiB** | 15.8% | 4.57 秒 | 37.4 MiB / 2.92 秒 |
 
-优先速度时，Ghost-Downloader-3 只开 `--pyside6-minimal` 是 142.0 MiB、4.52 秒；Umi-OCR 只开 `--pyside2-minimal` 是 151.9 MiB、3.99 秒；LabelImg 只开 `--pyqt5-minimal` 是 60.8 MiB、2.04 秒。
+优先速度时，Ghost-Downloader-3 只开 `--pyside6-minimal` 是 142.5 MiB、3.79 秒；Umi-OCR 只开 `--pyside2-minimal` 是 152.4 MiB、3.33 秒；LabelImg 只开 `--pyqt5-minimal` 是 61.2 MiB、1.76 秒。
 
-2026-12-30，Windows 11、Ryzen 5 5600、16 GB 内存、NVMe SSD，CPython 3.10.22 / 3.13.16 x64，PackGo 1.4.0 Release x64。每组预热 1 次后正式测量 1 次。
+2026-12-31，Windows 11、Ryzen 5 5600、16 GB 内存、NVMe SSD，CPython 3.10.22 / 3.13.16 x64，PackGo 1.5.3 Release x64。每组预热 1 次后正式测量 1 次。
 
 [全部配置和复现步骤](docs/BENCHMARK.md) · [逐轮原始数据](docs/benchmark-optimized.csv) · [测速脚本](tools/benchmark_packaging.py)
 
 ## 与 PyInstaller / Nuitka 对比
 
-2026-12-30 清缓存后以 Ghost-Downloader-3 v4.7.3 单次打包对比，全部结果均通过 `Ghost Downloader` 主窗口验证，Nuitka 的 13 个 FeaturePack 均加载成功。
+2026-12-31 清缓存后以 Ghost-Downloader-3 v4.7.3 对比，全部结果均通过 `Ghost Downloader` 主窗口验证，Nuitka 的 13 个 FeaturePack 均加载成功。PackGo 与 PyInstaller 各测 5 次取中位数（PyInstaller 每轮均带 `--clean`），Nuitka 为清空缓存后的单次结果。
 
 | 打包器 | 配置 | 体积 | 打包耗时 | 文件数 |
 |---|---|---:|---:|---:|
-| PackGo 1.4.0 | `--runtime-dlls=unicodedata --pyside6-minimal` | **135.8 MiB** | 6.05 秒 | 1664 |
-| PackGo 1.4.0 | `--pyside6-minimal` | 142.0 MiB | 4.53 秒 | 1687 |
-| PyInstaller 6.22.3 | `--onedir --windowed --contents-directory .` | 633.1 MiB | 119.79 秒 | 3280 |
-| Nuitka 4.4.4 | `scripts/deploy.py`（`--standalone --plugin-enable=pyside6`） | 151.4 MiB | 1676.83 秒 | 213 |
+| PackGo 1.5.3 | `--runtime-dlls=unicodedata --pyside6-minimal` | **136.3 MiB** | 5.00 秒 | 1686 |
+| PackGo 1.5.3 | `--pyside6-minimal` | 142.5 MiB | 3.98 秒 | 1709 |
+| PyInstaller 6.22.3 | `--onedir --windowed --contents-directory .` | 633.1 MiB | 87.17 秒 | 3280 |
+| Nuitka 4.4.4 | `scripts/deploy.py`（`--standalone --plugin-enable=pyside6`） | 151.4 MiB | 1772.04 秒 | 213 |
 
-PackGo `trim` 相比 PyInstaller 打包快 19.8 倍、体积小 78.6%，相比 Nuitka 打包快 277.0 倍、体积小 10.3%；仅 `--pyside6-minimal` 相比 PyInstaller 打包快 26.5 倍、体积小 77.6%，相比 Nuitka 打包快 370.5 倍、体积小 6.2%。原始数据见 [竞品对比 CSV](docs/benchmark-competitors.csv)。
+PackGo `trim` 相比 PyInstaller 打包快 17.4 倍、体积小 78.5%，相比 Nuitka 打包快 354.6 倍、体积小 10.0%；仅 `--pyside6-minimal` 相比 PyInstaller 打包快 21.9 倍、体积小 77.5%，相比 Nuitka 打包快 445.6 倍、体积小 5.9%。原始数据见 [竞品对比 CSV](docs/benchmark-competitors.csv)。
 
 ## 安装
 
@@ -89,12 +89,12 @@ packgo <script.py> [options]
 
 | 参数 | 说明 |
 | --- | --- |
-| `--runtime-dlls [MODULES]` | 按 import 图裁剪 `.runtime` 中的扩展模块；可追加逗号分隔的模块名（如 `ssl,sqlite3`）；使用 `--runtime-dlls=-tkinter` 显式排除第三方可选 Tk 依赖，入口直接导入 Tk 时拒绝排除 |
+| `--runtime-dlls [MODULES]` | 按 import 图裁剪 `.runtime` 中的扩展模块；可追加逗号分隔的模块名（如 `ssl,sqlite3`）；使用 `--runtime-dlls=-tkinter` 显式排除第三方可选 Tk 依赖，入口、业务模块或 `--assets` 中的 Python 脚本导入 Tk 时拒绝排除 |
 | `--strip` | 删除 `.dist-info`、测试/开发目录、头文件、`.pdb`、`.lib`、`.exp` |
 | `--pyqt5-minimal` / `--pyside2-minimal` / `--pyside6-minimal` / `--pyqt6-minimal` | 只保留实际 import 到的 Qt 模块、DLL 和插件 |
 | `--nicegui-minimal` / `--opencv-minimal` / `--onnxruntime-minimal` / `--scipy-minimal` / `--pywin32-minimal` | 按 import 闭包删掉用不到的组件 |
 
-`--strip` 删掉 `.dist-info` 后，`importlib.metadata.version()` 一类的元数据查询会失效。`*-minimal` 系列和 `--runtime-dlls` 依赖对 `.py` 的静态 import 分析，动态导入或运行时拼接路径加载的模块需要通过 `--assets` 或 `--runtime-dlls MODULES` 显式补充。
+`--strip` 删掉 `.dist-info` 后，`importlib.metadata.version()` 一类的元数据查询会失效；`*-minimal` 默认保留 `.dist-info`，与 `--strip` 同用时才删除。`*-minimal` 系列和 `--runtime-dlls` 依赖对 `.py` 的静态 import 分析，动态导入或运行时拼接路径加载的模块需要通过 `--assets` 或 `--runtime-dlls MODULES` 显式补充；入口脚本中的 `TYPE_CHECKING` 导入、捕获 `ImportError`/`ModuleNotFoundError` 的可选导入及非 Windows 平台分支不会作为硬依赖报错。
 
 ## 输出
 

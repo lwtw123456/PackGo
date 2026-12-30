@@ -5,7 +5,9 @@ python tools/run_matrix.py --python /path/to/python --skip-gui
 """
 
 import argparse
+import contextlib
 import csv
+import io
 import json
 import os
 from pathlib import Path
@@ -54,7 +56,8 @@ class Results(unittest.TestResult):
 def worker():
     suite = unittest.defaultTestLoader.discover(str(ROOT / 'tests'), pattern='test_*.py')
     result = Results()
-    suite.run(result)
+    with contextlib.redirect_stdout(io.StringIO()):
+        suite.run(result)
     print(json.dumps(result.rows))
     return int(not result.wasSuccessful())
 
@@ -86,7 +89,7 @@ def run(version, exe, skip_gui):
     try:
         proc = subprocess.run([exe, '-B', str(Path(__file__).resolve()), '--worker'],
                               env=env, capture_output=True, encoding='utf-8',
-                              errors='replace', timeout=90)
+                              errors='replace', timeout=600)
         rows = json.loads(proc.stdout or '[]')
         if not rows or proc.returncode not in (0, 1):
             raise ValueError('worker exit %s: %s' % (proc.returncode, proc.stderr))

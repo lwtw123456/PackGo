@@ -104,6 +104,11 @@ def strip_payload(rel):
     return bool(parts) and parts[-1].lower().endswith(STRIP_DEV_SUFFIXES)
 
 
+def _is_dist_info(rel):
+    top = rel.replace("\\", "/").split("/", 1)[0]
+    return top.endswith(".dist-info")
+
+
 PYQT5_DIST_NAMES = {"pyqt5", "pyqt5-qt5", "pyqt5-sip"}
 PYQT5_QML_MODULES = {"QtQml", "QtQuick", "QtQuickWidgets", "QtQuick3D",
                      "QtQuickControls2", "QtQuickLayouts", "QtQuickParticles",
@@ -770,7 +775,7 @@ def build_pyqt6_plan(env, used_modules):
 
 def pyqt6_allows(rel, plan):
     rel = rel.replace("\\", "/")
-    if rel.startswith("../Scripts/") or rel.startswith("Scripts/"):
+    if _keep_scripts(rel) or _is_dist_info(rel):
         return True
     if not rel.startswith("PyQt6/"):
         return False
@@ -792,7 +797,7 @@ def pyqt6_allows(rel, plan):
 
 def pyqt5_allows(rel, plan):
     rel = rel.replace("\\", "/")
-    if rel.startswith("../Scripts/") or rel.startswith("Scripts/"):
+    if _keep_scripts(rel) or _is_dist_info(rel):
         return True
     if not rel.startswith("PyQt5/"):
         return False
@@ -1169,7 +1174,7 @@ def build_pyside6_plan(env, used_modules):
 
 def pyside6_allows(rel, plan):
     rel = rel.replace("\\", "/")
-    if rel.startswith("../Scripts/") or rel.startswith("Scripts/"):
+    if _keep_scripts(rel) or _is_dist_info(rel):
         return True
     if not rel.startswith("PySide6/"):
         return False
@@ -1504,7 +1509,7 @@ def build_pyside2_plan(env, used_modules):
 
 def pyside2_allows(rel, plan):
     rel = rel.replace("\\", "/")
-    if rel.startswith("../Scripts/") or rel.startswith("Scripts/"):
+    if _keep_scripts(rel) or _is_dist_info(rel):
         return True
     if not rel.startswith("PySide2/"):
         return False
@@ -1609,7 +1614,7 @@ def nicegui_allows(rel, plan):
     # NiceGUI ships its multiprocessing worker beside the main package.
     if rel == "_nicegui_worker.py" or rel.startswith("_nicegui_worker/"):
         return True
-    if rel.startswith("nicegui-") and ".dist-info/" in rel:
+    if _is_dist_info(rel):
         return True
     if not rel.startswith("nicegui/"):
         return False
@@ -1646,7 +1651,7 @@ def build_opencv_plan(env, features):
 
 def opencv_allows(rel, plan):
     rel = rel.replace("\\", "/")
-    if _keep_scripts(rel):
+    if _keep_scripts(rel) or _is_dist_info(rel):
         return True
     if not rel.startswith("cv2/"):
         return False
@@ -1681,7 +1686,7 @@ def build_onnxruntime_plan(env, features):
 
 def onnxruntime_allows(rel, plan):
     rel = rel.replace("\\", "/")
-    if _keep_scripts(rel):
+    if _keep_scripts(rel) or _is_dist_info(rel):
         return True
     if not rel.startswith("onnxruntime/"):
         return False
@@ -1762,7 +1767,7 @@ def build_scipy_plan(env, used_modules):
 
 def scipy_allows(rel, plan):
     rel = rel.replace("\\", "/")
-    if _keep_scripts(rel):
+    if _keep_scripts(rel) or _is_dist_info(rel):
         return True
     if rel.startswith("scipy.libs/"):
         return True
@@ -1797,12 +1802,12 @@ def build_pywin32_plan(env, used_modules):
 
 def pywin32_allows(rel, plan):
     rel = rel.replace("\\", "/")
-    if _keep_scripts(rel):
+    if _keep_scripts(rel) or _is_dist_info(rel):
         return True
     if rel in ("pythoncom.py", "pywintypes.py"):
         return True
     top = rel.split("/")[0]
-    if top.endswith(".dist-info") or top in ("PyWin32.chm",):
+    if top == "PyWin32.chm":
         return False
     if top in ("win32", "win32com", "win32comext", "pythonwin",
                "pywin32_system32"):
@@ -2205,6 +2210,7 @@ class Environment(object):
         self.builtins = set(sys.builtin_module_names)
         self.stdlib_tops = set(getattr(sys, "stdlib_module_names", ()))
         self.planned_dists = None
+        self.needs_tk = False
         self.dists = index_dists(site_dirs)
         self.by_name = {}
         self.top_owner = {}
@@ -2337,31 +2343,244 @@ def module_package(module_name, is_package):
     return module_name if is_package else module_name.rpartition(".")[0]
 
 
+def _is_tk_import(name):
+    return name.split(".", 1)[0] in ("tkinter", "_tkinter")
+
+
+_UNKNOWN = object()
+
+
 def scan_imports(env, path, module_name, is_package, top_level_only=False):
+    names, _optional = scan_import_details(
+        env, path, module_name, is_package, top_level_only)
+    return names
+
+
+def scan_import_details(env, path, module_name, is_package, top_level_only=False):
     key = (path, module_name, is_package, top_level_only)
     if key not in env._imports:
-        env._imports[key] = _scan_imports(env, path, module_name, is_package, top_level_only)
+        env._imports[key] = _scan_imports(
+            env, path, module_name, is_package, top_level_only)
     return env._imports[key]
+
+
+def _eval_value(node, module_name):
+    if node is None:
+        return _UNKNOWN
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id == "__name__":
+            if module_name == "__main__":
+                return "__main__"
+            return _UNKNOWN
+        if node.id == "TYPE_CHECKING":
+            return False
+        return _UNKNOWN
+    if isinstance(node, ast.Attribute):
+        if isinstance(node.value, ast.Name):
+            base = node.value.id
+            if base == "sys":
+                if node.attr == "platform":
+                    return "win32"
+                if node.attr == "version_info":
+                    return sys.version_info
+            elif base == "os" and node.attr == "name":
+                return "nt"
+            elif base == "typing" and node.attr == "TYPE_CHECKING":
+                return False
+        owner = _eval_value(node.value, module_name)
+        if owner is _UNKNOWN:
+            return _UNKNOWN
+        try:
+            return getattr(owner, node.attr)
+        except (AttributeError, TypeError):
+            return _UNKNOWN
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        values = []
+        for item in node.elts:
+            value = _eval_value(item, module_name)
+            if value is _UNKNOWN:
+                return _UNKNOWN
+            values.append(value)
+        if isinstance(node, ast.Tuple):
+            return tuple(values)
+        if isinstance(node, ast.List):
+            return values
+        try:
+            return set(values)
+        except TypeError:
+            return _UNKNOWN
+    if isinstance(node, ast.UnaryOp):
+        if isinstance(node.op, ast.Not):
+            value = _eval_value(node.operand, module_name)
+            if value is _UNKNOWN:
+                return _UNKNOWN
+            return not bool(value)
+        value = _eval_value(node.operand, module_name)
+        if value is _UNKNOWN:
+            return _UNKNOWN
+        try:
+            if isinstance(node.op, ast.USub):
+                return -value
+            if isinstance(node.op, ast.UAdd):
+                return +value
+            if isinstance(node.op, ast.Invert):
+                return ~value
+        except TypeError:
+            return _UNKNOWN
+        return _UNKNOWN
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            result = True
+            unknown = False
+            for item in node.values:
+                value = _eval_value(item, module_name)
+                if value is _UNKNOWN:
+                    unknown = True
+                    continue
+                if not value:
+                    return value
+                result = value
+            return _UNKNOWN if unknown else result
+        if isinstance(node.op, ast.Or):
+            result = False
+            unknown = False
+            for item in node.values:
+                value = _eval_value(item, module_name)
+                if value is _UNKNOWN:
+                    unknown = True
+                    continue
+                if value:
+                    return value
+                result = value
+            return _UNKNOWN if unknown else result
+        return _UNKNOWN
+    if isinstance(node, ast.Compare):
+        left = _eval_value(node.left, module_name)
+        if left is _UNKNOWN:
+            return _UNKNOWN
+        for op, comparator in zip(node.ops, node.comparators):
+            right = _eval_value(comparator, module_name)
+            if right is _UNKNOWN:
+                return _UNKNOWN
+            result = _compare_values(left, op, right)
+            if result is _UNKNOWN:
+                return _UNKNOWN
+            if not result:
+                return False
+            left = right
+        return True
+    if isinstance(node, ast.IfExp):
+        state = _condition_state(node.test, module_name)
+        if state is None:
+            return _UNKNOWN
+        return _eval_value(node.body if state else node.orelse, module_name)
+    if isinstance(node, ast.Call):
+        if (isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "platform"):
+            if not node.args and not node.keywords:
+                if node.func.attr == "system":
+                    return "Windows"
+                if node.func.attr == "machine":
+                    return "AMD64"
+        if isinstance(node.func, ast.Attribute) and not node.keywords:
+            owner = _eval_value(node.func.value, module_name)
+            if isinstance(owner, str) and node.func.attr in (
+                    "startswith", "endswith", "lower", "upper"):
+                args = [_eval_value(arg, module_name) for arg in node.args]
+                if any(arg is _UNKNOWN for arg in args):
+                    return _UNKNOWN
+                try:
+                    return getattr(owner, node.func.attr)(*args)
+                except TypeError:
+                    return _UNKNOWN
+        return _UNKNOWN
+    return _UNKNOWN
+
+
+def _compare_values(left, op, right):
+    try:
+        if isinstance(op, ast.Eq):
+            return left == right
+        if isinstance(op, ast.NotEq):
+            return left != right
+        if isinstance(op, ast.Lt):
+            return left < right
+        if isinstance(op, ast.LtE):
+            return left <= right
+        if isinstance(op, ast.Gt):
+            return left > right
+        if isinstance(op, ast.GtE):
+            return left >= right
+        if isinstance(op, ast.In):
+            return left in right
+        if isinstance(op, ast.NotIn):
+            return left not in right
+        if isinstance(op, ast.Is):
+            return left is right
+        if isinstance(op, ast.IsNot):
+            return left is not right
+    except TypeError:
+        return _UNKNOWN
+    return _UNKNOWN
+
+
+def _condition_state(node, module_name):
+    value = _eval_value(node, module_name)
+    if value is _UNKNOWN:
+        return None
+    try:
+        return bool(value)
+    except Exception:
+        return None
+
+
+def _catches_import_error(node):
+    if node is None:
+        return True
+    if isinstance(node, ast.Name):
+        return node.id in (
+            "ImportError", "ModuleNotFoundError", "Exception", "BaseException")
+    if isinstance(node, ast.Attribute):
+        return node.attr in (
+            "ImportError", "ModuleNotFoundError", "Exception", "BaseException")
+    if isinstance(node, ast.Tuple):
+        return any(_catches_import_error(item) for item in node.elts)
+    return False
 
 
 def _scan_imports(env, path, module_name, is_package, top_level_only):
     names = set()
+    required_names = set()
+    optional = set()
     try:
         with open(path, "rb") as handle:
             source = handle.read()
     except OSError:
-        return names
+        return names, optional
     try:
         tree = ast.parse(source, filename=path)
     except SyntaxError:
         log("  ! cannot parse %s, skipped" % path)
-        return names
-    nodes = tree.body if top_level_only else ast.walk(tree)
-    for node in nodes:
+        return names, optional
+
+    def add_name(name, required):
+        if not name or name.startswith("."):
+            return
+        names.add(name)
+        if required:
+            required_names.add(name)
+        else:
+            optional.add(name)
+
+    def add_import(node, required):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                names.add(alias.name)
-        elif isinstance(node, ast.ImportFrom):
+                add_name(alias.name, required)
+            return
+        if isinstance(node, ast.ImportFrom):
             base = node.module or ""
             if node.level:
                 package = module_package(module_name, is_package)
@@ -2369,18 +2588,19 @@ def _scan_imports(env, path, module_name, is_package, top_level_only):
                     package = package.rpartition(".")[0]
                 base = (package + "." + base) if base else package
                 if base:
-                    names.add(base)
+                    add_name(base, required)
                 if not node.module:
                     for alias in node.names:
                         if alias.name != "*":
-                            names.add(base + "." + alias.name)
+                            add_name(base + "." + alias.name, required)
             elif base:
-                names.add(base)
+                add_name(base, required)
                 for alias in node.names:
                     candidate = base + "." + alias.name
                     if env.resolve(candidate)[0] != "missing":
-                        names.add(candidate)
-        elif isinstance(node, ast.Call):
+                        add_name(candidate, required)
+            return
+        if isinstance(node, ast.Call):
             func = node.func
             literal = None
             if isinstance(func, ast.Attribute) and func.attr == "import_module":
@@ -2390,8 +2610,114 @@ def _scan_imports(env, path, module_name, is_package, top_level_only):
                 if node.args and isinstance(node.args[0], ast.Constant):
                     literal = node.args[0].value
             if isinstance(literal, str):
-                names.add(literal)
-    return {n for n in names if n and not n.startswith(".")}
+                add_name(literal, required)
+
+    if top_level_only:
+        for node in tree.body:
+            add_import(node, True)
+        return names, set()
+
+    def visit_expr(node, required):
+        if node is None:
+            return
+        if isinstance(node, ast.Lambda):
+            visit_expr(node.args, required)
+            visit_expr(node.body, False)
+            return
+        if isinstance(node, ast.Call):
+            add_import(node, required)
+        for child in ast.iter_child_nodes(node):
+            visit_expr(child, required)
+
+    def walk_statements(nodes, required):
+        for node in nodes:
+            walk_statement(node, required)
+
+    def walk_statement(node, required):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            add_import(node, required)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for decorator in node.decorator_list:
+                visit_expr(decorator, required)
+            visit_expr(node.args, required)
+            if node.returns is not None:
+                visit_expr(node.returns, required)
+            walk_statements(node.body, False)
+            return
+        if isinstance(node, ast.ClassDef):
+            for expr in node.bases:
+                visit_expr(expr, required)
+            for keyword in node.keywords:
+                visit_expr(keyword, required)
+            for decorator in node.decorator_list:
+                visit_expr(decorator, required)
+            walk_statements(node.body, required)
+            return
+        if isinstance(node, ast.If):
+            visit_expr(node.test, required)
+            if isinstance(node.test, ast.Constant):
+                if node.test.value:
+                    walk_statements(node.body, required)
+                    walk_statements(node.orelse, False)
+                else:
+                    walk_statements(node.body, False)
+                    walk_statements(node.orelse, required)
+                return
+            state = _condition_state(node.test, module_name)
+            if state is True:
+                walk_statements(node.body, required)
+            elif state is False:
+                walk_statements(node.orelse, required)
+            else:
+                walk_statements(node.body, False)
+                walk_statements(node.orelse, False)
+            return
+        if isinstance(node, ast.Try) or node.__class__.__name__ == "TryStar":
+            catches = any(_catches_import_error(handler.type)
+                          for handler in node.handlers)
+            if catches:
+                walk_statements(node.body, False)
+                for handler in node.handlers:
+                    walk_statements(handler.body, False)
+                walk_statements(node.orelse, False)
+            else:
+                walk_statements(node.body, required)
+                for handler in node.handlers:
+                    walk_statements(handler.body, False)
+                walk_statements(node.orelse, required)
+            walk_statements(node.finalbody, required)
+            return
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                visit_expr(item.context_expr, required)
+                if item.optional_vars is not None:
+                    visit_expr(item.optional_vars, required)
+            walk_statements(node.body, required)
+            return
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            visit_expr(node.iter, required)
+            walk_statements(node.body, False)
+            walk_statements(node.orelse, False)
+            return
+        if isinstance(node, ast.While):
+            visit_expr(node.test, required)
+            walk_statements(node.body, False)
+            walk_statements(node.orelse, False)
+            return
+        if node.__class__.__name__ == "Match":
+            visit_expr(node.subject, required)
+            for case in node.cases:
+                if getattr(case, "guard", None) is not None:
+                    visit_expr(case.guard, False)
+                walk_statements(case.body, False)
+            return
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.expr):
+                visit_expr(child, required)
+
+    walk_statements(tree.body, True)
+    return names, optional - required_names
 
 
 def copy_tree(src, dst, skip_top=None, skip_any=None, skip_file=None):
@@ -2481,7 +2807,6 @@ def discover_runtime_roots(env, main_script, extra_spec="", asset_sources=()):
     queue = deque()
     seen_modules = set()
     seen_files = set()
-    module_name = os.path.splitext(os.path.basename(main_script))[0]
 
     # Optional GUI functions in otherwise CLI-only dependencies can pull in all
     # of Tcl/Tk. Keep conservative discovery unless the caller opts out.
@@ -2510,20 +2835,15 @@ def discover_runtime_roots(env, main_script, extra_spec="", asset_sources=()):
             extras.add(item)
             queue.append(item)
 
-    for name in scan_imports(env, main_script, module_name, False):
+    for name in scan_imports(env, main_script, "__main__", False):
         queue.append(name)
 
     for path, rel in asset_sources:
-        rel = rel.replace("\\", "/")
-        if not rel.lower().endswith(".py"):
+        identity = _asset_module_identity(rel)
+        if identity is None:
             continue
-        parts = rel[:-3].split("/")
-        is_package = parts[-1] == "__init__"
-        if is_package:
-            parts = parts[:-1]
-        if not parts or not all(part.isidentifier() for part in parts):
-            continue
-        for name in scan_imports(env, path, ".".join(parts), is_package):
+        module_name, is_package = identity
+        for name in scan_imports(env, path, module_name, is_package):
             queue.append(name)
 
     planned_dists = getattr(env, "planned_dists", None)
@@ -2774,6 +3094,31 @@ def asset_python_sources(env, specs, output_dir):
     return sources
 
 
+def _asset_module_identity(rel):
+    rel = rel.replace("\\", "/")
+    if not rel.lower().endswith(".py"):
+        return None
+    parts = rel[:-3].split("/")
+    is_package = parts[-1] == "__init__"
+    if is_package:
+        parts = parts[:-1]
+    if not parts or not all(part.isidentifier() for part in parts):
+        return None
+    return ".".join(parts), is_package
+
+
+def asset_sources_need_tk(env, asset_sources):
+    for path, rel in asset_sources:
+        identity = _asset_module_identity(rel)
+        if identity is None:
+            continue
+        module_name, is_package = identity
+        for name in scan_imports(env, path, module_name, is_package):
+            if _is_tk_import(name):
+                return True
+    return False
+
+
 def asset_destination_paths(env, specs, output_dir):
     plans, _errors = plan_assets(env, specs, output_dir)
     paths = set()
@@ -2835,55 +3180,26 @@ def copy_dist(env, payload, dist, strip=False, pyqt5_plan=None,
         batch = []
         for entry in dist.files:
             rel = posixpath.normpath(entry.replace("\\", "/"))
+            keep = True
             if minimal5:
-                if not pyqt5_allows(rel, pyqt5_plan):
-                    stripped += 1
-                    continue
+                keep = pyqt5_allows(rel, pyqt5_plan)
             elif minimal2:
-                if not pyside2_allows(rel, pyside2_plan):
-                    stripped += 1
-                    continue
+                keep = pyside2_allows(rel, pyside2_plan)
             elif minimal6:
-                if not pyside6_allows(rel, pyside6_plan):
-                    stripped += 1
-                    continue
+                keep = pyside6_allows(rel, pyside6_plan)
             elif minimal6p:
-                if not pyqt6_allows(rel, pyqt6_plan):
-                    stripped += 1
-                    continue
+                keep = pyqt6_allows(rel, pyqt6_plan)
             elif minimal_nicegui:
-                if not nicegui_allows(rel, nicegui_plan):
-                    stripped += 1
-                    continue
+                keep = nicegui_allows(rel, nicegui_plan)
             elif minimal_opencv:
-                if not opencv_allows(rel, opencv_plan):
-                    stripped += 1
-                    continue
-                if strip and strip_payload(rel):
-                    stripped += 1
-                    continue
+                keep = opencv_allows(rel, opencv_plan)
             elif minimal_onnxruntime:
-                if not onnxruntime_allows(rel, onnxruntime_plan):
-                    stripped += 1
-                    continue
-                if strip and strip_payload(rel):
-                    stripped += 1
-                    continue
+                keep = onnxruntime_allows(rel, onnxruntime_plan)
             elif minimal_scipy:
-                if not scipy_allows(rel, scipy_plan):
-                    stripped += 1
-                    continue
-                if strip and strip_payload(rel):
-                    stripped += 1
-                    continue
+                keep = scipy_allows(rel, scipy_plan)
             elif minimal_pywin32:
-                if not pywin32_allows(rel, pywin32_plan):
-                    stripped += 1
-                    continue
-                if strip and strip_payload(rel):
-                    stripped += 1
-                    continue
-            elif strip and strip_payload(rel):
+                keep = pywin32_allows(rel, pywin32_plan)
+            if not keep or (strip and strip_payload(rel)):
                 stripped += 1
                 continue
             if rel.startswith("__pycache__") or "/__pycache__/" in rel:
@@ -2984,6 +3300,7 @@ def collect(env, payload, main_script, errors, dry_run=False,
             opencv_minimal=False, onnxruntime_minimal=False,
             scipy_minimal=False, pywin32_minimal=False, scripts=False,
             output_dir=None):
+    env.needs_tk = False
     business_queue = []
     dist_queue = []
     seen_business = set()
@@ -3008,6 +3325,8 @@ def collect(env, payload, main_script, errors, dry_run=False,
     copied_scripts = set()
 
     def enqueue_module(dotted, strict=False):
+        if _is_tk_import(dotted):
+            env.needs_tk = True
         kind, path, root = env.resolve(dotted)
         if kind in ("builtin", "stdlib"):
             return
@@ -3050,9 +3369,11 @@ def collect(env, payload, main_script, errors, dry_run=False,
         seen_dists.add(key)
         dist_queue.append(dist)
 
-    module_name = os.path.splitext(os.path.basename(main_script))[0]
-    for name in scan_imports(env, main_script, module_name, False):
-        enqueue_module(name, strict=True)
+    module_name = "__main__"
+    entry_names, entry_optional = scan_import_details(
+        env, main_script, module_name, False)
+    for name in sorted(entry_names):
+        enqueue_module(name, strict=name not in entry_optional)
 
     while business_queue:
         dotted, source = business_queue.pop(0)
@@ -4034,17 +4355,6 @@ def main(argv=None):
     log("encrypt : %s" % ("yes" if args.encrypt else "no"))
     log("anti-vm : %s" % ("yes" if args.anti_vm else "no"))
 
-    need_tk = False
-    try:
-        tree = ast.parse(read_text(script), filename=script)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import) and any(a.name == "tkinter" for a in node.names):
-                need_tk = True
-            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("tkinter"):
-                need_tk = True
-    except SyntaxError:
-        pass
-
     log("- check dependencies")
     errors = []
     collect(env, None, script, errors, dry_run=True,
@@ -4071,6 +4381,7 @@ def main(argv=None):
     data_dir = None if args.onefile else os.path.join(out_dir, "core")
     exe_path = os.path.join(out_dir, name + ".exe")
     asset_sources = asset_python_sources(env, args.assets, out_dir)
+    need_tk = env.needs_tk or asset_sources_need_tk(env, asset_sources)
     excluded_assets = (asset_destination_paths(env, args.assets, out_dir)
                        if args.encrypt and args.assets else set())
 

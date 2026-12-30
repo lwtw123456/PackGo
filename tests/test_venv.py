@@ -149,6 +149,58 @@ class VenvIntegrationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn('venv/uv', (result.stdout + result.stderr).decode('utf-8', 'replace'))
 
+    def test_packer_isolated_from_working_directory(self):
+        shadow = self.temp / 'shadow'
+        shadow.mkdir()
+        (shadow / 'ast.py').write_text(
+            'raise RuntimeError("shadowed ast")\n', encoding='utf-8')
+        out = self.temp / 'out-shadow'
+        result = subprocess.run(
+            [str(PACKER), str(self.script), '--out', str(out), '--name', 'Probe',
+             '--python', str(self.venv)],
+            cwd=str(shadow), env=self.env, capture_output=True, timeout=180)
+        self.assertEqual(result.returncode, 0,
+                         (result.stdout + result.stderr).decode('utf-8', 'replace'))
+        self.assertTrue((out / 'core' / 'main.py').is_file())
+
+    def test_tkinter_import_variants_rejected_for_negative_runtime(self):
+        cases = {
+            'entry_ttk': ('import tkinter.ttk\n', None),
+            'business_ttk': ('from helper import run\n',
+                             'def run():\n    import tkinter.ttk\n'),
+        }
+        for name, (source, helper) in cases.items():
+            folder = self.temp / name
+            folder.mkdir()
+            script = folder / 'main.py'
+            script.write_text(source, encoding='utf-8')
+            if helper is not None:
+                (folder / 'helper.py').write_text(helper, encoding='utf-8')
+            out = self.temp / ('out-' + name)
+            result = subprocess.run(
+                [str(PACKER), str(script), '--out', str(out), '--name', 'Probe',
+                 '--runtime-dlls=-tkinter', '--python', str(self.venv)],
+                cwd=str(folder), env=self.env, capture_output=True, timeout=180)
+            self.assertEqual(result.returncode, 2, name)
+            output = (result.stdout + result.stderr).decode('utf-8', 'replace')
+            self.assertIn('cannot exclude explicitly requested tkinter', output)
+
+    def test_tkinter_ttk_copies_tcl_data(self):
+        if not (Path(sys.base_prefix) / 'tcl').is_dir():
+            self.skipTest('base interpreter has no tcl directory')
+        folder = self.temp / 'tk-ttk'
+        folder.mkdir()
+        script = folder / 'main.py'
+        script.write_text('import tkinter.ttk\n', encoding='utf-8')
+        out = self.temp / 'out-tk-ttk'
+        result = subprocess.run(
+            [str(PACKER), str(script), '--out', str(out), '--name', 'Probe',
+             '--python', str(self.venv)],
+            cwd=str(folder), env=self.env, capture_output=True, timeout=180)
+        self.assertEqual(result.returncode, 0,
+                         (result.stdout + result.stderr).decode('utf-8', 'replace'))
+        self.assertTrue((out / 'core' / '.runtime' / 'tcl').is_dir())
+
     def test_venv_directory_with_runtime_trimming(self):
         out = self.pack('trim', '--python', str(self.venv),
                         '--runtime-dlls=-tkinter')
