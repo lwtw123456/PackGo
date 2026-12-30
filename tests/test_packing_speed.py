@@ -61,6 +61,52 @@ class PackingTests(unittest.TestCase):
         with patch.object(pack.ast, 'parse', side_effect=AssertionError('duplicate parse')):
             self.assertEqual(pack.scan_imports(*args), {'sys', 'asyncio'})
 
+    def test_tcl_runtime_trims_unused_files(self):
+        runtime = self.root / 'runtime'
+        (runtime / 'DLLs').mkdir(parents=True)
+        (runtime / 'Lib').mkdir()
+        tcl_files = [
+            'tcl8.6/init.tcl',
+            'tcl8.6/clock.tcl',
+            'tcl8.6/encoding/cp936.enc',
+            'tcl8/8.5/msgcat-1.6.1.tm',
+            'tk8.6/tk.tcl',
+            'tk8.6/ttk/ttk.tcl',
+            'tk9.0/pkgIndex.tcl',
+            'libtcl9.0.4.zip',
+            'libtk9.0.4.zip',
+            'tix8.4.3/tix.tcl',
+            'tcl8.6/tzdata/PRC',
+            'tcl8.6/msgs/zh_cn.msg',
+            'tcl8.6/http1.0/http.tcl',
+            'tcl8.6/opt0.4/optparse.tcl',
+            'tk8.6/demos/hello',
+            'tk8.6/images/logo.gif',
+            'tk9.0/demos/hello',
+            'nmake/tcl.nmake',
+            'dde1.4/pkgIndex.tcl',
+            'reg1.3/pkgIndex.tcl',
+            'registry1.3/pkgIndex.tcl',
+            'tcl86t.lib',
+            'tclConfig.sh',
+        ]
+        for rel in tcl_files:
+            path = runtime / 'tcl' / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'x')
+        env = type('Env', (), {
+            'runtime_prefix': str(runtime),
+            'version_tag': '313',
+            'stdlib': str(runtime / 'Lib'),
+        })()
+        output = self.root / 'output'
+        pack.copy_runtime(env, pack.DirPayload(str(output)), True)
+        tcl_out = output / '.runtime' / 'tcl'
+        for rel in tcl_files[:9]:
+            self.assertTrue((tcl_out / rel).is_file(), rel)
+        for rel in tcl_files[9:]:
+            self.assertFalse((tcl_out / rel).exists(), rel)
+
     def test_explicit_tk_exclusion_is_opt_in(self):
         self.script.write_text('from helper import run\n', encoding='utf-8')
         (self.root / 'helper.py').write_text('def gui():\n    import _tkinter\n', encoding='utf-8')

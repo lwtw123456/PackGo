@@ -19,6 +19,16 @@
 
 #include "PackGo.h"
 #include "PackGoConfig.h"
+#include "anti_debug.h"
+#include "qvm_code.h"
+
+extern "C"
+{
+#include "vm.h"
+}
+
+
+static thread_local const char *g_packgo_qvm_fault = NULL;
 
 
 namespace packgo
@@ -156,6 +166,11 @@ bool RequireAdmin()
 bool SingleInstance()
 {
     return ::FindResourceW(NULL, L"SINGLE_INSTANCE", L"PACKGO") != NULL;
+}
+
+bool AntiVm()
+{
+    return ::FindResourceW(NULL, L"ANTI_VM", L"PACKGO") != NULL;
 }
 
 std::wstring InstanceMutexName()
@@ -1598,33 +1613,264 @@ bool CngOk(NTSTATUS status)
     return status >= 0;
 }
 
-bool DeriveCodeKeyHex(std::string &hex)
+const unsigned int kCodeBundleAlgorithmXpressHuff = 4;
+const size_t kCodeBundleHeaderSize = 44;
+const size_t kCodeBundleTagSize = 16;
+const wchar_t kCodePtrEnv[] = L"PACKGO_CODE_PTR";
+const wchar_t kCodeSizeEnv[] = L"PACKGO_CODE_SIZE";
+const wchar_t kCodeEventEnv[] = L"PACKGO_CODE_EVENT";
+
+std::wstring CngError(const wchar_t *what, NTSTATUS status)
 {
+    wchar_t buffer[96];
+    swprintf_s(buffer, L"%s failed: 0x%08X", what,
+               (unsigned int)(status & 0xFFFFFFFF));
+    return std::wstring(buffer);
+}
+
+typedef NTSTATUS (WINAPI *FnCngOpenAlgorithmProvider)(BCRYPT_ALG_HANDLE *, LPCWSTR, LPCWSTR, ULONG);
+typedef NTSTATUS (WINAPI *FnCngGetProperty)(BCRYPT_HANDLE, LPCWSTR, PUCHAR, ULONG, ULONG *, ULONG);
+typedef NTSTATUS (WINAPI *FnCngSetProperty)(BCRYPT_HANDLE, LPCWSTR, PUCHAR, ULONG, ULONG);
+typedef NTSTATUS (WINAPI *FnCngCreateHash)(BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
+typedef NTSTATUS (WINAPI *FnCngHashData)(BCRYPT_HASH_HANDLE, PUCHAR, ULONG, ULONG);
+typedef NTSTATUS (WINAPI *FnCngFinishHash)(BCRYPT_HASH_HANDLE, PUCHAR, ULONG, ULONG);
+typedef NTSTATUS (WINAPI *FnCngDestroyHash)(BCRYPT_HASH_HANDLE);
+typedef NTSTATUS (WINAPI *FnCngCloseAlgorithmProvider)(BCRYPT_ALG_HANDLE, ULONG);
+typedef NTSTATUS (WINAPI *FnCngGenerateSymmetricKey)(BCRYPT_ALG_HANDLE, BCRYPT_KEY_HANDLE *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
+typedef NTSTATUS (WINAPI *FnCngDecrypt)(BCRYPT_KEY_HANDLE, PUCHAR, ULONG, VOID *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG *, ULONG);
+typedef NTSTATUS (WINAPI *FnCngDestroyKey)(BCRYPT_KEY_HANDLE);
+typedef NTSTATUS (WINAPI *FnCngGenRandom)(BCRYPT_ALG_HANDLE, PUCHAR, ULONG, ULONG);
+
+struct CngApi
+{
+    FnCngOpenAlgorithmProvider OpenAlgorithmProvider;
+    FnCngGetProperty GetProperty;
+    FnCngSetProperty SetProperty;
+    FnCngCreateHash CreateHash;
+    FnCngHashData HashData;
+    FnCngFinishHash FinishHash;
+    FnCngDestroyHash DestroyHash;
+    FnCngCloseAlgorithmProvider CloseAlgorithmProvider;
+    FnCngGenerateSymmetricKey GenerateSymmetricKey;
+    FnCngDecrypt Decrypt;
+    FnCngDestroyKey DestroyKey;
+    FnCngGenRandom GenRandom;
+};
+
+template <size_t N>
+void DecodeWideName(const wchar_t (&src)[N], wchar_t (&dst)[N])
+{
+    for (size_t i = 0; i < N; ++i)
+    {
+        dst[i] = (wchar_t)(src[i] ^ 0x5A);
+    }
+}
+
+static const wchar_t kEncCngDll[] = {
+    0x0038, 0x0039, 0x0028, 0x0023, 0x002a, 0x002e, 0x0074,
+    0x003e, 0x0036, 0x0036, 0x005a
+};
+static const wchar_t kEncSha256[] = {
+    0x0009, 0x0012, 0x001b, 0x0068, 0x006f, 0x006c, 0x005a
+};
+static const wchar_t kEncAes[] = {
+    0x001b, 0x001f, 0x0009, 0x005a
+};
+static const wchar_t kEncChainingMode[] = {
+    0x0019, 0x0032, 0x003b, 0x0033, 0x0034, 0x0033, 0x0034,
+    0x003d, 0x0017, 0x0035, 0x003e, 0x003f, 0x005a
+};
+static const wchar_t kEncChainingModeGcm[] = {
+    0x0019, 0x0032, 0x003b, 0x0033, 0x0034, 0x0033, 0x0034,
+    0x003d, 0x0017, 0x0035, 0x003e, 0x003f, 0x001d, 0x0019, 0x0017, 0x005a
+};
+static const wchar_t kEncObjectLength[] = {
+    0x0015, 0x0038, 0x0030, 0x003f, 0x0039, 0x002e, 0x0016,
+    0x003f, 0x0034, 0x003d, 0x002e, 0x0032, 0x005a
+};
+
+unsigned int ExportNameHash(const char *name)
+{
+    unsigned int hash = 0;
+    while (*name)
+    {
+        hash = (hash >> 13) | (hash << 19);
+        hash += (unsigned char)*name++;
+    }
+    return hash;
+}
+
+void *ResolveExportByHash(HMODULE module, unsigned int target)
+{
+    const unsigned char *base = (const unsigned char *)module;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+    {
+        return NULL;
+    }
+    const IMAGE_NT_HEADERS *nt =
+        (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+    {
+        return NULL;
+    }
+    const IMAGE_DATA_DIRECTORY &dir =
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (dir.VirtualAddress == 0 || dir.Size == 0)
+    {
+        return NULL;
+    }
+    const IMAGE_EXPORT_DIRECTORY *exp =
+        (const IMAGE_EXPORT_DIRECTORY *)(base + dir.VirtualAddress);
+    const DWORD *names = (const DWORD *)(base + exp->AddressOfNames);
+    const WORD *ordinals = (const WORD *)(base + exp->AddressOfNameOrdinals);
+    const DWORD *functions = (const DWORD *)(base + exp->AddressOfFunctions);
+    for (DWORD i = 0; i < exp->NumberOfNames; ++i)
+    {
+        const char *name = (const char *)(base + names[i]);
+        if (ExportNameHash(name) != target)
+        {
+            continue;
+        }
+        const WORD ord = ordinals[i];
+        if (ord >= exp->NumberOfFunctions)
+        {
+            return NULL;
+        }
+        const DWORD rva = functions[ord];
+        if (rva == 0 || (rva >= dir.VirtualAddress &&
+                         rva < dir.VirtualAddress + dir.Size))
+        {
+            return NULL;
+        }
+        return (void *)(base + rva);
+    }
+    return NULL;
+}
+
+bool InitCngApi(CngApi *api)
+{
+    wchar_t dll_name[sizeof(kEncCngDll) / sizeof(kEncCngDll[0])];
+    DecodeWideName(kEncCngDll, dll_name);
+    HMODULE module = ::LoadLibraryW(dll_name);
+    SecureZeroMemory(dll_name, sizeof(dll_name));
+    if (module == NULL)
+    {
+        return false;
+    }
+    api->OpenAlgorithmProvider = (FnCngOpenAlgorithmProvider)ResolveExportByHash(module, 0xAD3B3E2Cu);
+    api->GetProperty = (FnCngGetProperty)ResolveExportByHash(module, 0x211E1E4Cu);
+    api->SetProperty = (FnCngSetProperty)ResolveExportByHash(module, 0x211E1E4Fu);
+    api->CreateHash = (FnCngCreateHash)ResolveExportByHash(module, 0x8105A138u);
+    api->HashData = (FnCngHashData)ResolveExportByHash(module, 0xE3122629u);
+    api->FinishHash = (FnCngFinishHash)ResolveExportByHash(module, 0xF825EA57u);
+    api->DestroyHash = (FnCngDestroyHash)ResolveExportByHash(module, 0x2616AE7Au);
+    api->CloseAlgorithmProvider = (FnCngCloseAlgorithmProvider)ResolveExportByHash(module, 0xF783037Bu);
+    api->GenerateSymmetricKey = (FnCngGenerateSymmetricKey)ResolveExportByHash(module, 0x6AC778EDu);
+    api->Decrypt = (FnCngDecrypt)ResolveExportByHash(module, 0x592029A4u);
+    api->DestroyKey = (FnCngDestroyKey)ResolveExportByHash(module, 0xD5E24588u);
+    api->GenRandom = (FnCngGenRandom)ResolveExportByHash(module, 0x4AACE573u);
+    return api->OpenAlgorithmProvider != NULL &&
+           api->GetProperty != NULL &&
+           api->SetProperty != NULL &&
+           api->CreateHash != NULL &&
+           api->HashData != NULL &&
+           api->FinishHash != NULL &&
+           api->DestroyHash != NULL &&
+           api->CloseAlgorithmProvider != NULL &&
+           api->GenerateSymmetricKey != NULL &&
+           api->Decrypt != NULL &&
+           api->DestroyKey != NULL &&
+           api->GenRandom != NULL;
+}
+
+CngApi *GetCngApi()
+{
+    static CngApi api = {};
+    static bool ready = InitCngApi(&api);
+    return ready ? &api : NULL;
+}
+
+bool ReadCodeBundleFile(const std::wstring &path, std::vector<unsigned char> &out)
+{
+    HANDLE handle = ::CreateFileW(path.c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE)
+    {
+        return false;
+    }
+    LARGE_INTEGER size;
+    if (!::GetFileSizeEx(handle, &size) || size.QuadPart <= 0 ||
+        size.QuadPart > (512LL << 20))
+    {
+        ::CloseHandle(handle);
+        return false;
+    }
+    out.resize((size_t)size.QuadPart);
+    size_t done = 0;
+    bool ok = true;
+    while (done < out.size())
+    {
+        DWORD got = 0;
+        DWORD want = (DWORD)((out.size() - done > (1u << 20)) ? (1u << 20)
+                                                              : (out.size() - done));
+        if (!::ReadFile(handle, out.data() + done, want, &got, NULL) || got == 0)
+        {
+            ok = false;
+            break;
+        }
+        done += got;
+    }
+    ::CloseHandle(handle);
+    return ok;
+}
+
+struct QvmCodeBundleJob
+{
+    const std::vector<unsigned char> *raw = NULL;
+    std::vector<unsigned char> *inner = NULL;
+    std::vector<unsigned char> plain;
+    std::wstring error;
+};
+
+static thread_local QvmCodeBundleJob *g_qvm_job = NULL;
+
+static bool QvmHashSha256(const unsigned char *data, ULONG length,
+                          unsigned char key[32])
+{
+    std::memset(key, 0, 32);
+    CngApi *cng = GetCngApi();
+    if (cng == NULL)
+    {
+        return false;
+    }
+    wchar_t algorithm[sizeof(kEncSha256) / sizeof(kEncSha256[0])];
+    wchar_t object_name[sizeof(kEncObjectLength) / sizeof(kEncObjectLength[0])];
+    DecodeWideName(kEncSha256, algorithm);
+    DecodeWideName(kEncObjectLength, object_name);
     BCRYPT_ALG_HANDLE alg = NULL;
     BCRYPT_HASH_HANDLE hash = NULL;
     std::vector<unsigned char> object;
-    unsigned char digest[32] = {};
     bool ok = false;
-    NTSTATUS status = ::BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0);
+    NTSTATUS status = cng->OpenAlgorithmProvider(&alg, algorithm, NULL, 0);
     if (CngOk(status))
     {
         DWORD object_length = 0;
         DWORD result = 0;
-        status = ::BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH,
-                                     (PUCHAR)&object_length, sizeof(object_length),
-                                     &result, 0);
+        status = cng->GetProperty(alg, object_name,
+                                  (PUCHAR)&object_length, sizeof(object_length),
+                                  &result, 0);
         if (CngOk(status) && object_length > 0)
         {
             object.resize(object_length);
-            status = ::BCryptCreateHash(alg, &hash, object.data(), object_length, NULL, 0, 0);
+            status = cng->CreateHash(alg, &hash, object.data(), object_length, NULL, 0, 0);
             if (CngOk(status))
             {
-                const char *notice = PACKGO_PROTECTION_NOTICE;
-                const ULONG length = (ULONG)strlen(notice);
-                status = ::BCryptHashData(hash, (PUCHAR)notice, length, 0);
+                status = cng->HashData(hash, (PUCHAR)data, length, 0);
                 if (CngOk(status))
                 {
-                    status = ::BCryptFinishHash(hash, digest, sizeof(digest), 0);
+                    status = cng->FinishHash(hash, key, 32, 0);
                     ok = CngOk(status);
                 }
             }
@@ -1632,46 +1878,506 @@ bool DeriveCodeKeyHex(std::string &hex)
     }
     if (hash != NULL)
     {
-        ::BCryptDestroyHash(hash);
+        cng->DestroyHash(hash);
     }
     if (alg != NULL)
     {
-        ::BCryptCloseAlgorithmProvider(alg, 0);
+        cng->CloseAlgorithmProvider(alg, 0);
     }
+    SecureZeroMemory(algorithm, sizeof(algorithm));
+    SecureZeroMemory(object_name, sizeof(object_name));
     if (!ok)
     {
-        return false;
+        SecureZeroMemory(key, 32);
     }
-    static const char digits[] = "0123456789abcdef";
-    hex.clear();
-    hex.reserve(sizeof(digest) * 2);
-    for (size_t i = 0; i < sizeof(digest); ++i)
-    {
-        hex.push_back(digits[(digest[i] >> 4) & 0x0F]);
-        hex.push_back(digits[digest[i] & 0x0F]);
-    }
-    return true;
+    return ok;
 }
 
-bool PrepareCodeKey(const std::wstring &data_dir)
+static intptr_t QvmSystemCalls(vm_t *vm, intptr_t *args)
 {
+    const int id = -1 - (int)args[0];
+    QvmCodeBundleJob *job = g_qvm_job;
+    switch (id)
+    {
+    case -1:
+        return (job != NULL && job->raw != NULL) ? (intptr_t)job->raw->size() : 0;
+    case -2:
+    {
+        if (job == NULL || job->raw == NULL)
+        {
+            return 0;
+        }
+        const int offset = (int)args[1];
+        const int length = (int)args[3];
+        if (offset < 0 || length < 0)
+        {
+            return 0;
+        }
+        const size_t off = (size_t)offset;
+        const size_t len = (size_t)length;
+        if (off > job->raw->size() || len > job->raw->size() - off)
+        {
+            return 0;
+        }
+        if (len == 0)
+        {
+            return 1;
+        }
+        if (VM_MemoryRangeValid(args[2], len, vm) != 0)
+        {
+            return 0;
+        }
+        std::memcpy(VM_ArgPtr(args[2], vm), job->raw->data() + off, len);
+        return 1;
+    }
+    case -3:
+    {
+        const char *notice = PACKGO_PROTECTION_NOTICE;
+        const size_t length = std::strlen(notice);
+        const int max_length = (int)args[2];
+        if (length == 0 || max_length < 0 || length > (size_t)max_length)
+        {
+            return 0;
+        }
+        if (VM_MemoryRangeValid(args[1], length, vm) != 0)
+        {
+            return 0;
+        }
+        std::memcpy(VM_ArgPtr(args[1], vm), notice, length);
+        return (intptr_t)length;
+    }
+    case -4:
+    {
+        if (job == NULL)
+        {
+            return 0;
+        }
+        const int length = (int)args[2];
+        if (length <= 0 ||
+            VM_MemoryRangeValid(args[1], (size_t)length, vm) != 0 ||
+            VM_MemoryRangeValid(args[3], 32, vm) != 0)
+        {
+            return 0;
+        }
+        unsigned char key[32] = {};
+        if (!QvmHashSha256((const unsigned char *)VM_ArgPtr(args[1], vm),
+                           (ULONG)length, key))
+        {
+            return 0;
+        }
+        std::memcpy(VM_ArgPtr(args[3], vm), key, sizeof(key));
+        SecureZeroMemory(key, sizeof(key));
+        return 1;
+    }
+    case -5:
+    {
+        if (job == NULL || job->raw == NULL ||
+            VM_MemoryRangeValid(args[1], 32, vm) != 0)
+        {
+            return 0;
+        }
+        const std::vector<unsigned char> &raw = *job->raw;
+        const unsigned int compressed_size = (unsigned int)args[2];
+        if (raw.size() < kCodeBundleHeaderSize + kCodeBundleTagSize ||
+            (size_t)compressed_size != raw.size() - kCodeBundleHeaderSize - kCodeBundleTagSize)
+        {
+            job->error = L"invalid encrypted code bundle size";
+            return 0;
+        }
+        const unsigned char *key = (const unsigned char *)VM_ArgPtr(args[1], vm);
+        CngApi *cng = GetCngApi();
+        if (cng == NULL)
+        {
+            job->error = L"code bundle cipher provider unavailable";
+            return 0;
+        }
+        BCRYPT_ALG_HANDLE alg = NULL;
+        BCRYPT_KEY_HANDLE hkey = NULL;
+        wchar_t cipher[sizeof(kEncAes) / sizeof(kEncAes[0])];
+        DecodeWideName(kEncAes, cipher);
+        NTSTATUS status = cng->OpenAlgorithmProvider(&alg, cipher, NULL, 0);
+        SecureZeroMemory(cipher, sizeof(cipher));
+        if (!CngOk(status))
+        {
+            job->error = CngError(L"code bundle cipher initialization", status);
+            return 0;
+        }
+        wchar_t chaining_name[sizeof(kEncChainingMode) / sizeof(kEncChainingMode[0])];
+        wchar_t chaining_mode[sizeof(kEncChainingModeGcm) / sizeof(kEncChainingModeGcm[0])];
+        DecodeWideName(kEncChainingMode, chaining_name);
+        DecodeWideName(kEncChainingModeGcm, chaining_mode);
+        status = cng->SetProperty(alg, chaining_name,
+                                  (PUCHAR)chaining_mode,
+                                  sizeof(chaining_mode), 0);
+        SecureZeroMemory(chaining_name, sizeof(chaining_name));
+        SecureZeroMemory(chaining_mode, sizeof(chaining_mode));
+        if (!CngOk(status))
+        {
+            job->error = CngError(L"code bundle chaining mode setup", status);
+            cng->CloseAlgorithmProvider(alg, 0);
+            return 0;
+        }
+        status = cng->GenerateSymmetricKey(alg, &hkey, NULL, 0, (PUCHAR)key, 32, 0);
+        if (!CngOk(status))
+        {
+            job->error = CngError(L"code bundle key setup", status);
+            cng->CloseAlgorithmProvider(alg, 0);
+            return 0;
+        }
+        job->plain.resize((size_t)compressed_size);
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO auth;
+        BCRYPT_INIT_AUTH_MODE_INFO(auth);
+        auth.pbNonce = (PUCHAR)(raw.data() + 16);
+        auth.cbNonce = 12;
+        auth.pbAuthData = (PUCHAR)raw.data();
+        auth.cbAuthData = (ULONG)kCodeBundleHeaderSize;
+        auth.pbTag = (PUCHAR)(raw.data() + kCodeBundleHeaderSize);
+        auth.cbTag = (ULONG)kCodeBundleTagSize;
+        ULONG got = 0;
+        const PUCHAR input = compressed_size
+            ? (PUCHAR)(raw.data() + kCodeBundleHeaderSize + kCodeBundleTagSize) : NULL;
+        status = cng->Decrypt(hkey, input, (ULONG)compressed_size, &auth,
+                              NULL, 0, job->plain.empty() ? NULL : job->plain.data(),
+                              (ULONG)job->plain.size(), &got, 0);
+        cng->DestroyKey(hkey);
+        cng->CloseAlgorithmProvider(alg, 0);
+        if (!CngOk(status))
+        {
+            job->error = CngError(L"code bundle decryption", status);
+            return 0;
+        }
+        if (got != compressed_size)
+        {
+            job->error = L"code bundle decrypt size mismatch";
+            return 0;
+        }
+        return 1;
+    }
+    case -6:
+        return (job != NULL) ? (intptr_t)job->plain.size() : 0;
+    case -7:
+    {
+        if (job == NULL || job->inner == NULL)
+        {
+            return 0;
+        }
+        const int algorithm = (int)args[1];
+        const unsigned int expected_size = (unsigned int)args[2];
+        if (algorithm != (int)kCodeBundleAlgorithmXpressHuff)
+        {
+            job->error = L"unsupported code bundle algorithm";
+            return 0;
+        }
+        OnefileDecompressor decompressor;
+        std::wstring decompress_error;
+        if (!decompressor.Open((DWORD)algorithm, decompress_error))
+        {
+            job->error = decompress_error;
+            return 0;
+        }
+        if (expected_size == 0)
+        {
+            job->inner->clear();
+            return 1;
+        }
+        job->inner->resize((size_t)expected_size);
+        size_t written = 0;
+        if (!decompressor.Decompress(job->plain.data(), job->plain.size(),
+                                     job->inner->data(), job->inner->size(), written))
+        {
+            job->error = L"failed to decompress code bundle";
+            return 0;
+        }
+        if (written != job->inner->size())
+        {
+            job->inner->resize(written);
+        }
+        return 1;
+    }
+    case -8:
+        return (job != NULL && job->inner != NULL) ? (intptr_t)job->inner->size() : 0;
+    case -9:
+        if (job == NULL || job->inner == NULL)
+        {
+            return 0;
+        }
+        *job->inner = job->plain;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static const wchar_t *QvmDecryptError(int code)
+{
+    switch (code)
+    {
+    case 1:
+        return L"encrypted code bundle is truncated";
+    case 2:
+        return L"invalid encrypted code bundle header";
+    case 3:
+        return L"invalid encrypted code bundle size";
+    case 4:
+        return L"unsupported code bundle algorithm";
+    case 5:
+        return L"code bundle is too large";
+    case 6:
+        return L"cannot derive code bundle key";
+    case 7:
+        return L"code bundle payload size mismatch";
+    case 8:
+        return L"cannot decrypt code bundle";
+    case 9:
+        return L"failed to decompress code bundle";
+    case 10:
+        return L"unexpected code bundle decompressed size";
+    case 11:
+        return L"cannot store code bundle payload";
+    default:
+        return L"cannot load encrypted code bundle";
+    }
+}
+
+bool DecryptCodeBundlePayload(const std::vector<unsigned char> &raw,
+                              std::vector<unsigned char> &inner,
+                              std::wstring &error)
+{
+    QvmCodeBundleJob job;
+    job.raw = &raw;
+    job.inner = &inner;
+    QvmCodeBundleJob *previous = g_qvm_job;
+    const char *previous_fault = g_packgo_qvm_fault;
+    g_qvm_job = &job;
+    g_packgo_qvm_fault = NULL;
+    vm_t vm;
+    std::memset(&vm, 0, sizeof(vm));
+    std::vector<unsigned char> bytecode(kPackGoQvmBytecode,
+                                        kPackGoQvmBytecode + kPackGoQvmBytecodeSize);
+    const bool loaded = VM_Create(&vm, "packgo_guard.qvm", bytecode.data(),
+                                  (int)bytecode.size(),
+                                  QvmSystemCalls) == 0;
+    int result = -1;
+    if (loaded)
+    {
+        result = (int)VM_Call(&vm, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        VM_Free(&vm);
+    }
+    g_qvm_job = previous;
+    const char *fault = g_packgo_qvm_fault;
+    g_packgo_qvm_fault = previous_fault;
+    const bool ok = loaded && result == 0;
+    if (!ok)
+    {
+        if (!job.error.empty())
+        {
+            error = job.error;
+        }
+        else if (!loaded)
+        {
+            error = L"cannot initialize code bundle virtual machine";
+            if (fault != NULL && fault[0] != '\0')
+            {
+                const std::wstring detail = Utf8ToWide(fault);
+                if (!detail.empty())
+                {
+                    error += L": " + detail;
+                }
+            }
+        }
+        else
+        {
+            error = QvmDecryptError(result);
+        }
+    }
+    if (!job.plain.empty())
+    {
+        SecureZeroMemory(job.plain.data(), job.plain.size());
+    }
+    if (!ok && !inner.empty())
+    {
+        SecureZeroMemory(inner.data(), inner.size());
+        inner.clear();
+    }
+    return ok;
+}
+
+void ReportCodeBundleError(const std::wstring &error)
+{
+    const std::wstring message = L"Cannot load encrypted code bundle:\n" + error;
+    HANDLE err = ::GetStdHandle(STD_ERROR_HANDLE);
+    bool printed = false;
+    if (err != NULL && err != INVALID_HANDLE_VALUE)
+    {
+        std::string text = WideToUtf8(message);
+        text += "\n";
+        DWORD written = 0;
+        printed = ::WriteFile(err, text.data(), (DWORD)text.size(), &written, NULL) != FALSE;
+    }
+#if !defined(PACKGO_NO_MESSAGEBOX)
+    if (!printed)
+    {
+        ::MessageBoxW(NULL, message.c_str(), L"PackGo - startup failed",
+                      MB_OK | MB_ICONERROR);
+    }
+#endif
+}
+
+struct CodeBufferWait
+{
+    void *buffer;
+    size_t size;
+    HANDLE event;
+};
+
+DWORD WINAPI WaitCodeBufferRead(LPVOID param)
+{
+    CodeBufferWait *state = (CodeBufferWait *)param;
+    ::WaitForSingleObject(state->event, INFINITE);
+    if (state->buffer != NULL)
+    {
+        if (state->size != 0)
+        {
+            ::SecureZeroMemory(state->buffer, state->size);
+        }
+        ::VirtualFree(state->buffer, 0, MEM_RELEASE);
+    }
+    if (state->event != NULL)
+    {
+        ::CloseHandle(state->event);
+    }
+    ::HeapFree(::GetProcessHeap(), 0, state);
+    return 0;
+}
+
+bool PrepareCodeBundle(const std::wstring &data_dir, std::wstring &error)
+{
+    ::SetEnvironmentVariableW(kCodePtrEnv, NULL);
+    ::SetEnvironmentVariableW(kCodeSizeEnv, NULL);
+    ::SetEnvironmentVariableW(kCodeEventEnv, NULL);
     const std::wstring code = Join(data_dir, PACKGO_CODE_PATH);
     if (!FileExists(code))
     {
         return true;
     }
-    std::string hex;
-    if (!DeriveCodeKeyHex(hex))
+    std::vector<unsigned char> raw;
+    if (!ReadCodeBundleFile(code, raw))
+    {
+        error = L"cannot read encrypted code bundle";
+        return false;
+    }
+    std::vector<unsigned char> inner;
+    if (!DecryptCodeBundlePayload(raw, inner, error))
     {
         return false;
     }
-    std::wstring value(hex.begin(), hex.end());
-    SetEnv(L"PACKGO_CODE_KEY", value);
+    const size_t inner_size = inner.size();
+    if (inner_size > 0xFFFFFFFFULL)
+    {
+        if (inner_size)
+        {
+            SecureZeroMemory(inner.data(), inner.size());
+        }
+        error = L"code bundle is too large";
+        return false;
+    }
+    std::wstring name = L"Local\\PackGoCode-";
+    name += std::to_wstring(::GetCurrentProcessId());
+    name += L"-";
+    unsigned char random[12] = {};
+    CngApi *cng = GetCngApi();
+    if (cng != NULL && CngOk(cng->GenRandom(NULL, random, sizeof(random),
+                                            BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
+    {
+        static const wchar_t digits[] = L"0123456789abcdef";
+        for (size_t i = 0; i < sizeof(random); ++i)
+        {
+            name.push_back(digits[(random[i] >> 4) & 0x0F]);
+            name.push_back(digits[random[i] & 0x0F]);
+        }
+    }
+    else
+    {
+        LARGE_INTEGER qpc{};
+        ::QueryPerformanceCounter(&qpc);
+        name += std::to_wstring((unsigned long long)qpc.QuadPart);
+    }
+    const std::wstring event_name = name + L"-ready";
+    const size_t alloc_size = inner_size ? inner_size : 1;
+    void *buffer = ::VirtualAlloc(NULL, alloc_size,
+                                  MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (buffer == NULL)
+    {
+        if (inner_size)
+        {
+            SecureZeroMemory(inner.data(), inner.size());
+        }
+        error = L"cannot allocate code bundle memory";
+        return false;
+    }
+    if (inner_size)
+    {
+        std::memcpy(buffer, inner.data(), inner_size);
+        SecureZeroMemory(inner.data(), inner.size());
+    }
+    HANDLE event = ::CreateEventW(NULL, TRUE, FALSE, event_name.c_str());
+    if (event == NULL)
+    {
+        if (inner_size)
+        {
+            SecureZeroMemory(buffer, inner_size);
+        }
+        ::VirtualFree(buffer, 0, MEM_RELEASE);
+        error = L"cannot create code bundle release event";
+        return false;
+    }
+    CodeBufferWait *state = (CodeBufferWait *)::HeapAlloc(
+        ::GetProcessHeap(), 0, sizeof(CodeBufferWait));
+    if (state == NULL)
+    {
+        ::CloseHandle(event);
+        if (inner_size)
+        {
+            SecureZeroMemory(buffer, inner_size);
+        }
+        ::VirtualFree(buffer, 0, MEM_RELEASE);
+        error = L"cannot allocate code bundle state";
+        return false;
+    }
+    state->buffer = buffer;
+    state->size = inner_size;
+    state->event = event;
+    HANDLE thread = ::CreateThread(NULL, 0, WaitCodeBufferRead, state, 0, NULL);
+    if (thread == NULL)
+    {
+        ::HeapFree(::GetProcessHeap(), 0, state);
+        ::CloseHandle(event);
+        if (inner_size)
+        {
+            SecureZeroMemory(buffer, inner_size);
+        }
+        ::VirtualFree(buffer, 0, MEM_RELEASE);
+        error = L"cannot start code bundle cleanup thread";
+        return false;
+    }
+    ::CloseHandle(thread);
+    SetEnv(kCodePtrEnv,
+           std::to_wstring((unsigned long long)(uintptr_t)buffer));
+    SetEnv(kCodeSizeEnv, std::to_wstring(inner_size));
+    SetEnv(kCodeEventEnv, event_name);
     return true;
 }
 
 HANDLE g_debugTimer = NULL;
 volatile LONG g_debugNoticeShown = 0;
+
+void ReportVirtualMachine()
+{
+#if !defined(PACKGO_NO_MESSAGEBOX)
+    ::MessageBoxW(NULL, L"检测到当前运行环境为虚拟机，程序无法继续运行。",
+                  L"PackGo", MB_OK | MB_ICONERROR);
+#endif
+}
 
 void WriteProtectionLine(const char *notice, FILE *stream, DWORD std_id)
 {
@@ -1706,7 +2412,7 @@ VOID CALLBACK DebuggerGuardCallback(PVOID, BOOLEAN)
     {
         return;
     }
-    if (!::IsDebuggerPresent())
+    if (!::np::IsDebuggerDetected())
     {
         return;
     }
@@ -1765,6 +2471,30 @@ void AttachParentConsoleIfNeeded()
 #endif
 }
 
+}
+
+
+extern "C" void Com_Error(vmErrorCode_t level, const char *error)
+{
+    (void)level;
+    g_packgo_qvm_fault = error;
+}
+
+extern "C" void *Com_malloc(size_t size, vm_t *vm, vmMallocType_t type)
+{
+    (void)vm;
+    (void)type;
+    return ::HeapAlloc(::GetProcessHeap(), 0, size);
+}
+
+extern "C" void Com_free(void *p, vm_t *vm, vmMallocType_t type)
+{
+    (void)vm;
+    (void)type;
+    if (p != NULL)
+    {
+        ::HeapFree(::GetProcessHeap(), 0, p);
+    }
 }
 
 
@@ -1859,9 +2589,10 @@ bool PackGo::CheckEnviron(const wchar_t *data_dir)
         Report();
         return false;
     }
-    if (!packgo::PrepareCodeKey(_data))
+    std::wstring code_error;
+    if (!packgo::PrepareCodeBundle(_data, code_error))
     {
-        Report();
+        packgo::ReportCodeBundleError(code_error);
         return false;
     }
 
@@ -1985,6 +2716,11 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
     if (cleanup >= 0)
     {
         return cleanup;
+    }
+    if (packgo::AntiVm() && ::np::IsVirtualMachineDetected())
+    {
+        packgo::ReportVirtualMachine();
+        return 1;
     }
 
     const std::wstring exe = packgo::ModulePath();

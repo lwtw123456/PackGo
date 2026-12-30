@@ -12,15 +12,11 @@ _HAS_CONSOLE = False
 _REAL_EXISTS = os.path.exists
 _REAL_ISFILE = os.path.isfile
 
-CODE_BUNDLE_MAGIC = b"PGCODE01"
-CODE_BUNDLE_VERSION = 1
-CODE_BUNDLE_ALGORITHM_RAW = 0
-CODE_BUNDLE_ALGORITHM_XPRESS_HUFF = 4
-CODE_BUNDLE_HEADER_SIZE = 44
-CODE_BUNDLE_TAG_SIZE = 16
 CODE_INNER_MAGIC = b"PGCODEM1"
 CODE_BUNDLE_REL = os.path.join(".packgo", "code.pak")
-CODE_KEY_ENV = "PACKGO_CODE_KEY"
+CODE_PTR_ENV = "PACKGO_CODE_PTR"
+CODE_SIZE_ENV = "PACKGO_CODE_SIZE"
+CODE_EVENT_ENV = "PACKGO_CODE_EVENT"
 
 QT_PLUGIN_DIRS = (
     ("PySide6", ("plugins",)),
@@ -161,154 +157,32 @@ def _u64(data, offset):
     return int.from_bytes(data[offset:offset + 8], "little")
 
 
-def _cng_decrypt_gcm(key, nonce, ciphertext, aad, tag):
-    import ctypes
-    from ctypes import wintypes
-
-    class AuthInfo(ctypes.Structure):
-        _fields_ = [
-            ("cbSize", wintypes.ULONG),
-            ("dwInfoVersion", wintypes.ULONG),
-            ("pbNonce", ctypes.c_void_p),
-            ("cbNonce", wintypes.ULONG),
-            ("pbAuthData", ctypes.c_void_p),
-            ("cbAuthData", wintypes.ULONG),
-            ("pbTag", ctypes.c_void_p),
-            ("cbTag", wintypes.ULONG),
-            ("pbMacContext", ctypes.c_void_p),
-            ("cbMacContext", wintypes.ULONG),
-            ("cbAAD", wintypes.ULONG),
-            ("cbData", ctypes.c_ulonglong),
-            ("dwFlags", wintypes.ULONG),
-        ]
-
-    dll = ctypes.WinDLL("bcrypt", use_last_error=True)
-    dll.BCryptOpenAlgorithmProvider.argtypes = [
-        ctypes.POINTER(wintypes.HANDLE), ctypes.c_wchar_p,
-        ctypes.c_wchar_p, wintypes.ULONG]
-    dll.BCryptOpenAlgorithmProvider.restype = ctypes.c_long
-    dll.BCryptSetProperty.argtypes = [
-        wintypes.HANDLE, ctypes.c_wchar_p, ctypes.c_void_p,
-        wintypes.ULONG, wintypes.ULONG]
-    dll.BCryptSetProperty.restype = ctypes.c_long
-    dll.BCryptGenerateSymmetricKey.argtypes = [
-        wintypes.HANDLE, ctypes.POINTER(wintypes.HANDLE),
-        ctypes.c_void_p, wintypes.ULONG, ctypes.c_void_p,
-        wintypes.ULONG, wintypes.ULONG]
-    dll.BCryptGenerateSymmetricKey.restype = ctypes.c_long
-    dll.BCryptDecrypt.argtypes = [
-        wintypes.HANDLE, ctypes.c_void_p, wintypes.ULONG,
-        ctypes.POINTER(AuthInfo), ctypes.c_void_p, wintypes.ULONG,
-        ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG),
-        wintypes.ULONG]
-    dll.BCryptDecrypt.restype = ctypes.c_long
-    dll.BCryptDestroyKey.argtypes = [wintypes.HANDLE]
-    dll.BCryptDestroyKey.restype = ctypes.c_long
-    dll.BCryptCloseAlgorithmProvider.argtypes = [wintypes.HANDLE, wintypes.ULONG]
-    dll.BCryptCloseAlgorithmProvider.restype = ctypes.c_long
-
-    if len(key) != 32:
-        raise ValueError("invalid code bundle key length")
-    if len(nonce) != 12:
-        raise ValueError("invalid code bundle nonce length")
-    if len(tag) != 16:
-        raise ValueError("invalid code bundle tag length")
-    alg = wintypes.HANDLE()
-    hkey = wintypes.HANDLE()
-    status = dll.BCryptOpenAlgorithmProvider(
-        ctypes.byref(alg), "AES", None, 0)
-    if status < 0:
-        raise OSError("BCryptOpenAlgorithmProvider failed: 0x%08X" %
-                      (status & 0xffffffff))
+def _signal_code_buffer(event_name):
+    if not event_name:
+        return
     try:
-        mode = ctypes.create_unicode_buffer("ChainingModeGCM")
-        status = dll.BCryptSetProperty(
-            alg, "ChainingMode", mode, ctypes.sizeof(mode), 0)
-        if status < 0:
-            raise OSError("BCryptSetProperty failed: 0x%08X" %
-                          (status & 0xffffffff))
-        key_buf = (ctypes.c_char * len(key)).from_buffer_copy(key)
-        status = dll.BCryptGenerateSymmetricKey(
-            alg, ctypes.byref(hkey), None, 0, key_buf, len(key), 0)
-        if status < 0:
-            raise OSError("BCryptGenerateSymmetricKey failed: 0x%08X" %
-                          (status & 0xffffffff))
-        nonce_buf = (ctypes.c_char * len(nonce)).from_buffer_copy(nonce)
-        aad_buf = ((ctypes.c_char * len(aad)).from_buffer_copy(aad)
-                   if aad else None)
-        data_buf = ((ctypes.c_char * len(ciphertext)).from_buffer_copy(ciphertext)
-                    if ciphertext else None)
-        out_buf = (ctypes.create_string_buffer(len(ciphertext))
-                   if ciphertext else None)
-        tag_buf = (ctypes.c_char * 16).from_buffer_copy(tag)
-        info = AuthInfo()
-        info.cbSize = ctypes.sizeof(AuthInfo)
-        info.dwInfoVersion = 1
-        info.pbNonce = ctypes.addressof(nonce_buf)
-        info.cbNonce = len(nonce)
-        if aad_buf is not None:
-            info.pbAuthData = ctypes.addressof(aad_buf)
-            info.cbAuthData = len(aad)
-        info.pbTag = ctypes.addressof(tag_buf)
-        info.cbTag = 16
-        got = wintypes.ULONG(0)
-        status = dll.BCryptDecrypt(
-            hkey, data_buf, len(ciphertext), ctypes.byref(info), None, 0,
-            out_buf, len(ciphertext), ctypes.byref(got), 0)
-        if status < 0:
-            raise OSError("code bundle authentication failed: 0x%08X" %
-                          (status & 0xffffffff))
-        if got.value != len(ciphertext):
-            raise OSError("code bundle decrypt size mismatch")
-        return out_buf.raw[:got.value] if out_buf is not None else b""
-    finally:
-        if hkey.value:
-            dll.BCryptDestroyKey(hkey)
-        if alg.value:
-            dll.BCryptCloseAlgorithmProvider(alg, 0)
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenEventW.argtypes = [
+            wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.OpenEventW.restype = wintypes.HANDLE
+        kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+        kernel32.SetEvent.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenEventW(0x0002, False, event_name)
+        if not handle:
+            return
+        try:
+            kernel32.SetEvent(handle)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        pass
 
 
-def _xpress_decompress(data, expected_size):
-    import ctypes
-    from ctypes import wintypes
-
-    dll = ctypes.WinDLL("cabinet", use_last_error=True)
-    create = dll.CreateDecompressor
-    create.argtypes = [wintypes.DWORD, ctypes.c_void_p,
-                       ctypes.POINTER(wintypes.HANDLE)]
-    create.restype = wintypes.BOOL
-    decompress = dll.Decompress
-    decompress.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t,
-                           ctypes.c_void_p, ctypes.c_size_t,
-                           ctypes.POINTER(ctypes.c_size_t)]
-    decompress.restype = wintypes.BOOL
-    close = dll.CloseDecompressor
-    close.argtypes = [wintypes.HANDLE]
-    close.restype = wintypes.BOOL
-    handle = wintypes.HANDLE()
-    if not create(CODE_BUNDLE_ALGORITHM_XPRESS_HUFF, None,
-                  ctypes.byref(handle)):
-        raise OSError("CreateDecompressor failed: %d" %
-                      ctypes.get_last_error())
-    try:
-        if expected_size == 0:
-            return b""
-        out = ctypes.create_string_buffer(expected_size)
-        src = ((ctypes.c_char * len(data)).from_buffer_copy(data)
-               if data else None)
-        size = ctypes.c_size_t(0)
-        if not decompress(handle, src, len(data), out, expected_size,
-                          ctypes.byref(size)):
-            raise OSError("Decompress failed: %d" %
-                          ctypes.get_last_error())
-        if size.value != expected_size:
-            raise OSError("unexpected code bundle decompressed size")
-        return out.raw[:size.value]
-    finally:
-        close(handle)
-
-
-def _parse_code_bundle(inner):
+def _parse_code_bundle(inner, data_dir):
     if len(inner) < 16 or inner[:8] != CODE_INNER_MAGIC:
         raise ValueError("invalid code bundle payload header")
     if _u32(inner, 8) != 1:
@@ -343,51 +217,45 @@ def _parse_code_bundle(inner):
         if key in seen:
             raise ValueError("duplicate code bundle entry: " + rel)
         seen.add(key)
-        files[rel] = data
+        origin = os.path.join(data_dir, *rel.split("/"))
+        try:
+            files[rel] = compile(data, origin, "exec", dont_inherit=True)
+        except SyntaxError as exc:
+            raise ValueError("invalid code bundle module %s: %s" % (rel, exc))
+        del data
     if pos != len(inner):
         raise ValueError("code bundle payload has trailing bytes")
     return files
 
 
-def _load_code_bundle(path):
-    with open(path, "rb") as handle:
-        raw = handle.read()
-    if len(raw) < CODE_BUNDLE_HEADER_SIZE + CODE_BUNDLE_TAG_SIZE:
-        raise ValueError("encrypted code bundle is truncated")
-    if raw[:8] != CODE_BUNDLE_MAGIC or _u32(raw, 8) != CODE_BUNDLE_VERSION:
-        raise ValueError("invalid encrypted code bundle header")
-    algorithm = _u32(raw, 12)
-    nonce = raw[16:28]
-    compressed_size = _u64(raw, 28)
-    plain_size = _u64(raw, 36)
-    if len(raw) != (CODE_BUNDLE_HEADER_SIZE + CODE_BUNDLE_TAG_SIZE +
-                    compressed_size):
-        raise ValueError("invalid encrypted code bundle size")
-    key_hex = os.environ.pop(CODE_KEY_ENV, "")
-    if not key_hex:
-        raise ValueError("missing encrypted code bundle key")
+def _read_code_bundle():
+    ptr_text = os.environ.pop(CODE_PTR_ENV, "")
+    size_text = os.environ.pop(CODE_SIZE_ENV, "")
+    event_name = os.environ.pop(CODE_EVENT_ENV, "")
     try:
-        key = bytes.fromhex(key_hex)
-    except ValueError:
-        raise ValueError("invalid encrypted code bundle key")
-    tag = raw[CODE_BUNDLE_HEADER_SIZE:
-              CODE_BUNDLE_HEADER_SIZE + CODE_BUNDLE_TAG_SIZE]
-    ciphertext = raw[CODE_BUNDLE_HEADER_SIZE + CODE_BUNDLE_TAG_SIZE:]
-    plain = _cng_decrypt_gcm(key, nonce, ciphertext, raw[:CODE_BUNDLE_HEADER_SIZE],
-                             tag)
-    if len(plain) != compressed_size:
-        raise ValueError("decrypted code bundle size mismatch")
-    if algorithm == CODE_BUNDLE_ALGORITHM_XPRESS_HUFF:
-        if plain_size > (1 << 31):
-            raise ValueError("code bundle is too large")
-        inner = _xpress_decompress(plain, plain_size)
-    elif algorithm == CODE_BUNDLE_ALGORITHM_RAW:
-        if len(plain) != plain_size:
-            raise ValueError("code bundle payload size mismatch")
-        inner = plain
-    else:
-        raise ValueError("unsupported code bundle algorithm")
-    return _parse_code_bundle(inner)
+        if not ptr_text or not size_text:
+            raise ValueError("missing decrypted code bundle")
+        try:
+            size = int(size_text)
+            pointer = int(ptr_text)
+        except ValueError:
+            raise ValueError("invalid decrypted code bundle")
+        if size < 0 or pointer <= 0:
+            raise ValueError("invalid decrypted code bundle")
+        if size == 0:
+            return b""
+        import ctypes
+        return ctypes.string_at(pointer, size)
+    finally:
+        _signal_code_buffer(event_name)
+
+
+def _load_code_bundle(data_dir):
+    raw = _read_code_bundle()
+    try:
+        return _parse_code_bundle(raw, data_dir)
+    finally:
+        del raw
 
 
 class _BundleResourcePath(object):
@@ -406,12 +274,13 @@ class _BundleResourcePath(object):
             return self.finder.data_dir
         return os.path.join(self.finder.data_dir, *self.rel.split("/"))
 
-    def _virtual(self):
-        hit = self.finder._lookup(self.rel) if self.rel else None
-        return hit[1] if hit is not None else None
+    def _virtual_exists(self):
+        if not self.rel:
+            return False
+        return self.finder._lookup(self.rel) is not None
 
     def is_file(self):
-        return self._virtual() is not None or os.path.isfile(self._actual())
+        return self._virtual_exists() or os.path.isfile(self._actual())
 
     def is_dir(self):
         if not self.rel:
@@ -458,32 +327,19 @@ class _BundleResourcePath(object):
                                       children[lower])
 
     def open(self, mode="r", *args, **kwargs):
-        data = self._virtual()
-        if data is not None:
-            if any(item in mode for item in "wa+"):
-                raise OSError("encrypted code resources are read-only")
-            if "b" in mode:
-                import io
-                return io.BytesIO(data)
-            import io
-            encoding = kwargs.pop("encoding", None) or "utf-8"
-            errors = kwargs.pop("errors", None) or "strict"
-            newline = kwargs.pop("newline", None)
-            return io.TextIOWrapper(io.BytesIO(data), encoding=encoding,
-                                    errors=errors, newline=newline)
+        if self._virtual_exists():
+            raise OSError("source is not available for encrypted code")
         return open(self._actual(), mode, *args, **kwargs)
 
     def read_bytes(self):
-        data = self._virtual()
-        if data is not None:
-            return data
+        if self._virtual_exists():
+            raise OSError("source is not available for encrypted code")
         with open(self._actual(), "rb") as handle:
             return handle.read()
 
     def read_text(self, encoding=None, errors=None):
-        data = self._virtual()
-        if data is not None:
-            return data.decode(encoding or "utf-8", errors or "strict")
+        if self._virtual_exists():
+            raise OSError("source is not available for encrypted code")
         with open(self._actual(), "r", encoding=encoding, errors=errors) as handle:
             return handle.read()
 
@@ -523,49 +379,36 @@ class _BundleResourceReader(object):
 
 
 class _CodeBundleLoader(object):
-    def __init__(self, finder, fullname, origin, raw, is_package, rel):
+    def __init__(self, finder, fullname, origin, code, is_package, rel):
         self.finder = finder
         self.fullname = fullname
         self.origin = origin
-        self.raw = raw
+        self.code = code
         self.is_package_flag = is_package
         self.rel = rel
-        self._compiled = None
 
     def create_module(self, spec):
         return None
 
-    def _code(self):
-        if self._compiled is None:
-            self._compiled = compile(self.raw, self.origin, "exec",
-                                     dont_inherit=True)
-        return self._compiled
-
     def exec_module(self, module):
-        exec(self._code(), module.__dict__)
+        exec(self.code, module.__dict__)
 
     def get_filename(self, fullname):
         return self.origin
 
     def get_code(self, fullname):
-        return self._code()
+        return self.code
 
     def get_source(self, fullname):
-        try:
-            import importlib.util
-            return importlib.util.decode_source(self.raw)
-        except Exception:
-            return self.raw.decode("utf-8", "replace")
+        return None
 
     def is_package(self, fullname):
         return self.is_package_flag
 
     def get_data(self, path):
         rel = self.finder._rel_path(path)
-        if rel is not None:
-            hit = self.finder._lookup(rel)
-            if hit is not None:
-                return hit[1]
+        if rel is not None and self.finder._lookup(rel) is not None:
+            raise OSError("source is not available for encrypted code")
         with open(path, "rb") as handle:
             return handle.read()
 
@@ -582,8 +425,8 @@ class _CodeBundleFinder(object):
         self.files = dict(files)
         self._files_ci = {}
         self._dirs_ci = set()
-        for rel, data in self.files.items():
-            self._files_ci[rel.lower()] = (rel, data)
+        for rel, code in self.files.items():
+            self._files_ci[rel.lower()] = (rel, code)
             parts = rel.split("/")[:-1]
             current = []
             for part in parts:
@@ -606,23 +449,22 @@ class _CodeBundleFinder(object):
     def _lookup(self, rel):
         return self._files_ci.get(rel.lower())
 
-    def _virtual_data(self, path):
+    def _virtual_exists(self, path):
         if isinstance(path, int):
-            return None
+            return False
         try:
             raw = os.fspath(path)
         except TypeError:
-            return None
+            return False
         if isinstance(raw, bytes):
             try:
                 raw = os.fsdecode(raw)
             except Exception:
-                return None
+                return False
         rel = self._rel_path(raw)
         if not rel:
-            return None
-        hit = self._lookup(rel)
-        return hit[1] if hit is not None else None
+            return False
+        return self._lookup(rel) is not None
 
     def _has_dir(self, rel):
         if not rel:
@@ -694,8 +536,8 @@ class _CodeBundleFinder(object):
                 origin = os.path.join(entry_dir, tail + ".py")
             if hit is None:
                 continue
-            rel_actual, raw = hit
-            loader = _CodeBundleLoader(self, fullname, origin, raw,
+            rel_actual, code = hit
+            loader = _CodeBundleLoader(self, fullname, origin, code,
                                        is_package, rel_actual)
             spec = ModuleSpec(fullname, loader, origin=origin,
                               is_package=is_package)
@@ -759,7 +601,7 @@ def _patch_code_file_access(finder):
                 return True
         except (OSError, ValueError, TypeError):
             return False
-        return finder._virtual_data(path) is not None
+        return finder._virtual_exists(path)
 
     def isfile(path):
         try:
@@ -767,7 +609,7 @@ def _patch_code_file_access(finder):
                 return True
         except (OSError, ValueError, TypeError):
             return False
-        return finder._virtual_data(path) is not None
+        return finder._virtual_exists(path)
 
     class BundleOpen(object):
         _packgo_bundle = True
@@ -781,20 +623,9 @@ def _patch_code_file_access(finder):
                                          newline=newline, closefd=closefd,
                                          opener=opener)
                 except FileNotFoundError:
-                    data = finder._virtual_data(file)
-                    if data is not None and opener is None:
-                        import io
-                        raw = io.BytesIO(data)
-                        if "b" in mode:
-                            return raw
-                        kwargs = {}
-                        if encoding is not None:
-                            kwargs["encoding"] = encoding
-                        if errors is not None:
-                            kwargs["errors"] = errors
-                        if newline is not None:
-                            kwargs["newline"] = newline
-                        return io.TextIOWrapper(raw, **kwargs)
+                    if finder._virtual_exists(file):
+                        raise OSError(
+                            "source is not available for encrypted code")
                     raise
             return original_open(file, mode=mode, buffering=buffering,
                                  encoding=encoding, errors=errors,
@@ -831,29 +662,39 @@ def _install_code_bundle(data_dir, files):
     return finder
 
 
+def _new_script_module(name, filename):
+    module = types.ModuleType(name)
+    module.__file__ = filename
+    module.__package__ = None
+    module.__spec__ = None
+    module.__loader__ = None
+    module.__cached__ = None
+    module.__builtins__ = builtins
+    return module
+
+
+def _read_script_code(script):
+    with open(script, "rb") as handle:
+        return compile(handle.read(), script, "exec")
+
+
 def _load_spawn_main(script, code_files=None):
     current = sys.modules.get("__main__")
     if getattr(current, "__file__", None) == script:
         return current
     if code_files is not None:
-        raw = code_files.get("main.py")
-        if raw is None:
+        code = code_files.get("main.py")
+        if code is None:
             return None
-        module = types.ModuleType("__mp_main__")
-        module.__file__ = script
-        module.__package__ = None
-        module.__spec__ = None
-        module.__loader__ = None
-        module.__cached__ = None
-        module.__builtins__ = builtins
-        exec(compile(raw, script, "exec", dont_inherit=True), module.__dict__)
+        module = _new_script_module("__mp_main__", script)
+        exec(code, module.__dict__)
         sys.modules["__main__"] = sys.modules["__mp_main__"] = module
         return module
     if not os.path.isfile(script):
         return None
     import runpy
-    module = types.ModuleType("__mp_main__")
     content = runpy.run_path(script, run_name="__mp_main__")
+    module = _new_script_module("__mp_main__", script)
     module.__dict__.update(content)
     sys.modules["__main__"] = sys.modules["__mp_main__"] = module
     return module
@@ -862,20 +703,12 @@ def _load_spawn_main(script, code_files=None):
 def _run_script(script, code_files=None):
     sys.argv = [script] + sys.argv[2:]
     if code_files is not None:
-        raw = code_files.get("main.py")
-        if raw is None:
+        code = code_files.get("main.py")
+        if code is None:
             raise RuntimeError("Cannot find main.py in the code bundle")
-        code = compile(raw, script, "exec")
     else:
-        with open(script, "rb") as handle:
-            code = compile(handle.read(), script, "exec")
-    module = types.ModuleType("__main__")
-    module.__file__ = script
-    module.__package__ = None
-    module.__spec__ = None
-    module.__loader__ = None
-    module.__cached__ = None
-    module.__builtins__ = builtins
+        code = _read_script_code(script)
+    module = _new_script_module("__main__", script)
     sys.modules["__main__"] = module
     exec(code, module.__dict__)
 
@@ -908,13 +741,7 @@ def _run_spawn_child(script, code_files=None):
     if loaded_main is not None:
         module = loaded_main
     else:
-        module = types.ModuleType("__main__")
-        module.__file__ = "<multiprocessing spawn>"
-        module.__package__ = None
-        module.__spec__ = None
-        module.__loader__ = None
-        module.__cached__ = None
-        module.__builtins__ = builtins
+        module = _new_script_module("__main__", "<multiprocessing spawn>")
         sys.modules["__main__"] = module
     exec(compile(child_code, "<multiprocessing spawn>", "exec"), module.__dict__)
     return True
@@ -944,7 +771,7 @@ def _bootstrap():
     bundle_path = os.path.join(data, CODE_BUNDLE_REL)
     if os.path.isfile(bundle_path):
         try:
-            code_files = _load_code_bundle(bundle_path)
+            code_files = _load_code_bundle(data)
         except Exception as exc:
             return _fail("Cannot load encrypted code bundle:\n%s" % exc)
         if "main.py" not in code_files:

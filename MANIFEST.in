@@ -6,5 +6,5 @@ include setup.cfg
 include setup.py
 recursive-include bootstrap *.py
 recursive-include packer *.cmake *.cpp *.h *.py
-recursive-include third_party *.h
+recursive-include third_party *.h *.cpp
 recursive-include tools *.py

@@ -19,7 +19,7 @@ with patch.object(sys, 'path', [str(ROOT / 'packer')] + sys.path):
 
 
 EXPECTED_NOTICE_HASH = (
-    '1b1448cb6bd0fcff577ace8945dcbc091ba4d65044fd1372b108b06378044479'
+    'a7cc86bf947be66e626b4f80ea0b215e821c082349e40d0429f2c3158a00314b'
 )
 
 
@@ -84,15 +84,25 @@ def source_files():
             '    conn.close()\n'
             '\n'
             'if __name__ == "__main__":\n'
+            '    assert not any(k.startswith("PACKGO_CODE_") for k in os.environ)\n'
             '    core = Path(__file__).resolve().parent\n'
             '    leaked = os.environ.get("PACKGO_CODE_KEY")\n'
-            '    src = inspect.getsource(helper).splitlines()[0]\n'
+            '    try:\n'
+            '        src = inspect.getsource(helper).splitlines()[0]\n'
+            '    except Exception:\n'
+            '        src = "SOURCE_HIDDEN"\n'
             '    mods = sorted(item.name for item in pkgutil.iter_modules(demo_pkg.__path__))\n'
-            '    pkg_text = resources.files("demo_pkg").joinpath("__init__.py").read_text(encoding="utf-8").splitlines()[1]\n'
+            '    try:\n'
+            '        pkg_text = resources.files("demo_pkg").joinpath("__init__.py").read_text(encoding="utf-8")\n'
+            '    except OSError:\n'
+            '        pkg_text = "SOURCE_HIDDEN"\n'
             '    asset = (core / "data" / "text.txt").read_text(encoding="utf-8")\n'
             '    cfg_path = demo_pkg.config.__file__\n'
             '    cfg_ok = os.path.exists(cfg_path)\n'
-            '    cfg_text = open(cfg_path, encoding="utf-8").read().strip() if cfg_ok else ""\n'
+            '    try:\n'
+            '        cfg_text = open(cfg_path, encoding="utf-8").read().strip() if cfg_ok else ""\n'
+            '    except OSError:\n'
+            '        cfg_text = "SOURCE_HIDDEN"\n'
             '    print("INFO", helper.VALUE, src, mods, leaked, core.name, pkg_text)\n'
             '    print("CFG", cfg_ok, cfg_text)\n'
             '    print("FILES", (core / "main.py").exists(),\n'
@@ -141,7 +151,7 @@ class BundleUnitTests(unittest.TestCase):
     def test_notice_literal_and_cng_digest(self):
         notice = packer.PROTECTION_NOTICE
         self.assertEqual(len(notice.split('\n')), 3)
-        self.assertEqual(len(notice.encode('utf-8')), 624)
+        self.assertEqual(len(notice.encode('utf-8')), 705)
         digest = hashlib.sha256(notice.encode('utf-8')).hexdigest()
         self.assertEqual(digest, EXPECTED_NOTICE_HASH)
         self.assertEqual(packer._cng_sha256(notice.encode('utf-8')).hex(), digest)
@@ -337,9 +347,10 @@ class EncryptIntegrationTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         stdout = decode_text(run.stdout).replace('\r\n', '\n')
         self.assertIn(
-            "INFO 加密助手 VALUE = \"加密助手\" ['config', 'helper'] None core VERSION = \"1.0\"",
+            "INFO 加密助手 SOURCE_HIDDEN ['config', 'helper'] None core "
+            "SOURCE_HIDDEN",
             stdout)
-        self.assertIn('CFG True VALUE = "配置"', stdout)
+        self.assertIn('CFG True SOURCE_HIDDEN', stdout)
         self.assertIn('FILES False True False', stdout)
         self.assertIn('ASSET 外部资源', stdout)
         combined = run.stdout + run.stderr
@@ -351,6 +362,33 @@ class EncryptIntegrationTests(unittest.TestCase):
         self.assertEqual(spawn.returncode, 0, spawn.stderr)
         spawn_out = decode_text(spawn.stdout).replace('\r\n', '\n')
         self.assertIn("SPAWN 0 ['child', '加密助手', None]", spawn_out)
+
+    def test_bootstrap_has_no_python_crypto_implementation(self):
+        source = (ROOT / 'bootstrap' / 'packgo_entry.py').read_text(
+            encoding='utf-8')
+        for marker in ('_cng_decrypt_gcm', 'BCryptDecrypt',
+                       'BCryptOpenAlgorithmProvider', 'ChainingModeGCM',
+                       'PACKGO_CODE_KEY'):
+            self.assertNotIn(marker, source)
+        self.assertIn('PACKGO_CODE_PTR', source)
+
+    def test_onedir_encrypt_raw_bundle_runs(self):
+        raw = os.urandom(131072)
+        raw = raw.replace(b'\x00', b'x').replace(b'\n', b'n').replace(b'\r', b'r')
+        script = self.root / 'raw_app.py'
+        script.write_bytes(
+            b'# -*- coding: latin-1 -*-\n# ' + raw +
+            b'\nprint("RAW_BUNDLE_OK")\n')
+        out = self.pack(script, '--encrypt')
+        bundle = out / 'core' / packer.CODE_BUNDLE_REL
+        data = bundle.read_bytes()
+        _magic, _version, algorithm, _nonce, _compressed, _plain = \
+            packer.CODE_BUNDLE_PREFIX.unpack_from(data, 0)
+        self.assertEqual(algorithm, packer.CODE_BUNDLE_ALGORITHM_RAW)
+        run = subprocess.run([str(out / 'Probe.exe')], cwd=script.parent,
+                             env=self.env, capture_output=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn('RAW_BUNDLE_OK', decode_text(run.stdout))
 
     def test_onefile_encrypt_archive_runs_and_spawns(self):
         script = write_project(self.root)
@@ -373,9 +411,10 @@ class EncryptIntegrationTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         stdout = decode_text(run.stdout).replace('\r\n', '\n')
         self.assertIn(
-            "INFO 加密助手 VALUE = \"加密助手\" ['config', 'helper'] None core VERSION = \"1.0\"",
+            "INFO 加密助手 SOURCE_HIDDEN ['config', 'helper'] None core "
+            "SOURCE_HIDDEN",
             stdout)
-        self.assertIn('CFG True VALUE = "配置"', stdout)
+        self.assertIn('CFG True SOURCE_HIDDEN', stdout)
         self.assertIn('FILES False True False', stdout)
         self.assertIn('ASSET 外部资源', stdout)
         self.assertIn("SPAWN 0 ['child', '加密助手', None]", stdout)

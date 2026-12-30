@@ -1,0 +1,702 @@
+// NovaProtect Anti-Debug Module Implementation
+//
+// Modified by lwtw123456, 2026-12-30: trimmed to a standalone Windows x64
+// module with bool-valued check APIs.
+//
+// Emits self contained x64 machine code. Nothing here depends on the packer,
+// on an import table or on any external symbol: modules are found through the
+// PEB loader lists and exports are resolved by walking the PE export directory
+// with a ROR13 name hash. Every block is position independent, so the code
+// can be dropped into executable memory without generating relocations.
+//
+// ABI of every emitted block:
+//     uint32_t fn(void);       // 0 = clean, 1 = detected, 2 = unavailable
+// Non volatile registers (rbx, rbp, rsi, rdi, r12-r15) are preserved, only
+// rax/rcx/rdx/r8-r11 are clobbered. The stack stays 16 byte aligned across
+// calls into Windows APIs (the prologue lands on rsp % 16 == 8).
+//
+// The detection logic mirrors runtime/prot64.c (np_chk_peb, np_chk_ntglobal,
+// np_chk_heap, np_chk_ntquery, np_chk_dr, np_chk_timing, np_chk_cpuid) so the
+// generator and the runtime agree on "clean".
+#include "anti_debug.h"
+
+#include <windows.h>
+#include <intrin.h>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+static_assert(sizeof(void*) == 8, "NovaProtect anti-debug supports Windows x64 only");
+
+namespace np {
+namespace {
+
+// ===========================================================================
+// ROR13 hashes of the exported names, computed over the raw ASCII bytes the
+// way runtime/prot64.c folds them (no case conversion: export names are used
+// verbatim). The resolver walks every module's export directory.
+// ===========================================================================
+static constexpr uint32_t H_NtQueryInformationProcess = 0xB10FD839u;
+static constexpr uint32_t H_GetThreadContext          = 0x68A7C7D2u;
+
+enum Reg { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7,
+           R8 = 8, R9 = 9, R10 = 10, R11 = 11, R12 = 12, R13 = 13, R14 = 14, R15 = 15 };
+
+// ---------------------------------------------------------------------------
+// assembler with a label based relocation pass
+// ---------------------------------------------------------------------------
+struct Asm {
+    std::vector<uint8_t> b;
+    std::vector<size_t> relSite;
+    std::vector<size_t> relNext;
+    std::vector<int>    relLabel;
+    std::vector<size_t> labelOff;
+
+    size_t n() const { return b.size(); }
+    void u8(uint8_t v)   { b.push_back(v); }
+    void u32(uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); }
+    void u64(uint64_t v) { for (int i = 0; i < 8; i++) b.push_back((uint8_t)(v >> (8 * i))); }
+
+    int newLabel() { labelOff.push_back(0); return (int)labelOff.size() - 1; }
+    void mark(int id) { labelOff[(size_t)id] = b.size(); }
+    void addRel(size_t site, int id) { relSite.push_back(site); relNext.push_back(b.size()); relLabel.push_back(id); }
+    void resolve() {
+        for (size_t i = 0; i < relSite.size(); i++) {
+            int64_t d = (int64_t)labelOff[(size_t)relLabel[i]] - (int64_t)relNext[i];
+            uint32_t v = (uint32_t)(int32_t)d;
+            for (int k = 0; k < 4; k++) b[relSite[i] + (size_t)k] = (uint8_t)(v >> (8 * k));
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// encoding helpers
+// ---------------------------------------------------------------------------
+uint8_t rexW(int regf, int rm) { return (uint8_t)(0x48 | (((regf >> 3) & 1) << 2) | ((rm >> 3) & 1)); }
+
+// modrm for mod=10 (disp32) with no SIB (base must not be rsp/r12)
+void modrmMem32(Asm& a, int regf, int base) { a.u8((uint8_t)(0x80 | ((regf & 7) << 3) | (base & 7))); }
+// modrm for mod=10 with SIB, index = none, base = rsp/r12
+void sibMem32(Asm& a, int regf, int base) {
+    a.u8((uint8_t)(0x84 | ((regf & 7) << 3)));
+    a.u8((uint8_t)(0x24 | (((base >> 3) & 1) << 3)));
+}
+void mem32(Asm& a, int regf, int base) {
+    if ((base & 7) == 4) sibMem32(a, regf, base); else modrmMem32(a, regf, base);
+}
+
+// REX prefix (0x40 | R | B) emitted only when a high register is involved.
+void rexIf(Asm& a, int regf, int rm) {
+    uint8_t r = (uint8_t)(0x40 | (((regf >> 3) & 1) << 2) | ((rm >> 3) & 1));
+    if (r != 0x40) a.u8(r);
+}
+
+// REX for an instruction with a SIB byte: W | R(dst) | X(index) | B(base).
+uint8_t rexSIB(int w, int dst, int index, int base) {
+    return (uint8_t)(0x40 | (w << 3) | (((dst   >> 3) & 1) << 2)
+                          | (((index >> 3) & 1) << 1) | ((base >> 3) & 1));
+}
+void emitRexSIB(Asm& a, int w, int dst, int index, int base) {
+    uint8_t r = rexSIB(w, dst, index, base);
+    if (r != 0x40) a.u8(r);
+}
+
+// --- data movement ---------------------------------------------------------
+void movRI32(Asm& a, int reg, uint32_t v) { if (reg >= 8) a.u8(0x41); a.u8((uint8_t)(0xB8 + (reg & 7))); a.u32(v); }
+void movRI64(Asm& a, int reg, uint64_t v) { a.u8(rexW(0, reg)); a.u8((uint8_t)(0xB8 + (reg & 7))); a.u64(v); }
+void movRR64(Asm& a, int dst, int src) { a.u8(rexW(src, dst)); a.u8(0x89); a.u8((uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7))); }
+void movRR32(Asm& a, int dst, int src) { rexIf(a, src, dst); a.u8(0x89); a.u8((uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7))); }
+void movR64BaseDisp(Asm& a, int dst, int base, int32_t d) {
+    a.u8(rexW(dst, base)); a.u8(0x8B); mem32(a, dst, base); a.u32((uint32_t)d);
+}
+void movR32BaseDisp(Asm& a, int dst, int base, int32_t d) {
+    rexIf(a, dst, base); a.u8(0x8B); mem32(a, dst, base); a.u32((uint32_t)d);
+}
+void movzxR32ByteBaseDisp(Asm& a, int dst, int base, int32_t d) {
+    rexIf(a, dst, base); a.u8(0x0F); a.u8(0xB6); mem32(a, dst, base); a.u32((uint32_t)d);
+}
+void leaR64BaseDisp(Asm& a, int dst, int base, int32_t d) {
+    a.u8(rexW(dst, base)); a.u8(0x8D); mem32(a, dst, base); a.u32((uint32_t)d);
+}
+// lea dst64, [base + index*1]   (mod = 00, disp = 0; scale 1 for byte offsets)
+void leaR64BaseIndex1(Asm& a, int dst, int base, int index) {
+    emitRexSIB(a, 1, dst, index, base);
+    a.u8(0x8D);
+    a.u8((uint8_t)(0x04 | ((dst & 7) << 3)));
+    a.u8((uint8_t)((0 << 6) | ((index & 7) << 3) | (base & 7)));
+}
+// mov dst32, [base + index*4]   (mod = 00, disp = 0)
+void movR32BaseIndex4(Asm& a, int dst, int base, int index) {
+    emitRexSIB(a, 0, dst, index, base);
+    a.u8(0x8B);
+    a.u8((uint8_t)(0x04 | ((dst & 7) << 3)));
+    a.u8((uint8_t)((2 << 6) | ((index & 7) << 3) | (base & 7)));
+}
+// movzx dst32, word ptr [base + index*2]   (mod = 00, disp = 0)
+void movR32BaseIndex2(Asm& a, int dst, int base, int index) {
+    emitRexSIB(a, 0, dst, index, base);
+    a.u8(0x0F); a.u8(0xB7);
+    a.u8((uint8_t)(0x04 | ((dst & 7) << 3)));
+    a.u8((uint8_t)((1 << 6) | ((index & 7) << 3) | (base & 7)));
+}
+// --- rsp relative ----------------------------------------------------------
+// All rsp relative forms use SIB with base = 100b (rsp/r12). The base is rsp,
+// so only the register field (R bit) can need a REX prefix; getting this wrong
+// silently turns "lea r8, [rsp+x]" into "lea rax, [rsp+x]".
+void movR64RspDisp(Asm& a, int dst, int32_t d) { a.u8((uint8_t)(0x48 | (((dst >> 3) & 1) << 2))); a.u8(0x8B); a.u8((uint8_t)(0x84 | ((dst & 7) << 3))); a.u8(0x24); a.u32((uint32_t)d); }
+void movR32RspDisp(Asm& a, int dst, int32_t d) { if (dst >= 8) a.u8(0x44); a.u8(0x8B); a.u8((uint8_t)(0x84 | ((dst & 7) << 3))); a.u8(0x24); a.u32((uint32_t)d); }
+void movRspDispR64(Asm& a, int32_t d, int src) { a.u8((uint8_t)(0x48 | (((src >> 3) & 1) << 2))); a.u8(0x89); a.u8((uint8_t)(0x84 | ((src & 7) << 3))); a.u8(0x24); a.u32((uint32_t)d); }
+void movRspDispR32(Asm& a, int32_t d, int src) { if (src >= 8) a.u8(0x44); a.u8(0x89); a.u8((uint8_t)(0x84 | ((src & 7) << 3))); a.u8(0x24); a.u32((uint32_t)d); }
+void movRspDispImm64(Asm& a, int32_t d, uint64_t v) { a.u8(0x48); a.u8(0xC7); a.u8(0x84); a.u8(0x24); a.u32((uint32_t)d); a.u32((uint32_t)v); }
+void movRspDisp32Imm32(Asm& a, int32_t d, uint32_t v) { a.u8(0xC7); a.u8(0x84); a.u8(0x24); a.u32((uint32_t)d); a.u32(v); }
+void leaR64RspDisp(Asm& a, int dst, int32_t d) { a.u8((uint8_t)(0x48 | (((dst >> 3) & 1) << 2))); a.u8(0x8D); a.u8((uint8_t)(0x84 | ((dst & 7) << 3))); a.u8(0x24); a.u32((uint32_t)d); }
+
+// --- stack -----------------------------------------------------------------
+void pushR64(Asm& a, int reg) { if (reg >= 8) a.u8(0x41); a.u8((uint8_t)(0x50 + (reg & 7))); }
+void popR64(Asm& a, int reg)  { if (reg >= 8) a.u8(0x41); a.u8((uint8_t)(0x58 + (reg & 7))); }
+void subRspImm(Asm& a, uint32_t v) { a.u8(0x48); a.u8(0x81); a.u8(0xEC); a.u32(v); }
+void addRspImm(Asm& a, uint32_t v) { a.u8(0x48); a.u8(0x81); a.u8(0xC4); a.u32(v); }
+
+// --- alu -------------------------------------------------------------------
+void xorRR32(Asm& a, int dst, int src) { rexIf(a, src, dst); a.u8(0x31); a.u8((uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7))); }
+void addRR64(Asm& a, int dst, int src) { a.u8(rexW(src, dst)); a.u8(0x01); a.u8((uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7))); }
+void subRR64(Asm& a, int dst, int src) { a.u8(rexW(src, dst)); a.u8(0x29); a.u8((uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7))); }
+void orRR32(Asm& a, int dst, int src) { rexIf(a, src, dst); a.u8(0x09); a.u8((uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7))); }
+void orRR64(Asm& a, int dst, int src) { a.u8(rexW(src, dst)); a.u8(0x09); a.u8((uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7))); }
+void andRI32(Asm& a, int dst, uint32_t v) { a.u8(0x81); a.u8((uint8_t)(0xE0 | (dst & 7))); a.u32(v); }
+void testRR32(Asm& a, int r1, int r2) { rexIf(a, r2, r1); a.u8(0x85); a.u8((uint8_t)(0xC0 | ((r2 & 7) << 3) | (r1 & 7))); }
+void testRR64(Asm& a, int r1, int r2) { a.u8(rexW(r2, r1)); a.u8(0x85); a.u8((uint8_t)(0xC0 | ((r2 & 7) << 3) | (r1 & 7))); }
+void cmpRI32(Asm& a, int reg, uint32_t v) { a.u8(0x81); a.u8((uint8_t)(0xF8 | (reg & 7))); a.u32(v); }
+void cmpRI8(Asm& a, int reg, uint8_t v) { a.u8(0x83); a.u8((uint8_t)(0xF8 | (reg & 7))); a.u8(v); }
+void cmpRR32(Asm& a, int dst, int src) { rexIf(a, src, dst); a.u8(0x39); a.u8((uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7))); }
+void cmpRR64(Asm& a, int dst, int src) { a.u8(rexW(src, dst)); a.u8(0x39); a.u8((uint8_t)(0xC0 | ((src & 7) << 3) | (dst & 7))); }
+void shlRI64(Asm& a, int reg, uint8_t v) { a.u8(0x48); a.u8(0xC1); a.u8((uint8_t)(0xE0 | (reg & 7))); a.u8(v); }
+void shlRI32(Asm& a, int reg, uint8_t v) { a.u8(0xC1); a.u8((uint8_t)(0xE0 | (reg & 7))); a.u8(v); }
+void shrRI32(Asm& a, int reg, uint8_t v) { a.u8(0xC1); a.u8((uint8_t)(0xE8 | (reg & 7))); a.u8(v); }
+void shrRI64(Asm& a, int reg, uint8_t v) { a.u8(0x48); a.u8(0xC1); a.u8((uint8_t)(0xE8 | (reg & 7))); a.u8(v); }
+void incR64(Asm& a, int reg) { a.u8(rexW(0, reg)); a.u8(0xFF); a.u8((uint8_t)(0xC0 | (reg & 7))); }
+void decR32(Asm& a, int reg) { if (reg >= 8) a.u8(0x41); a.u8(0xFF); a.u8((uint8_t)(0xC8 | (reg & 7))); }
+void rdtsc(Asm& a) { a.u8(0x0F); a.u8(0x31); }
+void cpuid(Asm& a) { a.u8(0x0F); a.u8(0xA2); }
+void repStosq(Asm& a) { a.u8(0xF3); a.u8(0x48); a.u8(0xAB); }
+void callR64(Asm& a, int reg) { if (reg >= 8) a.u8(0x41); a.u8(0xFF); a.u8((uint8_t)(0xD0 | (reg & 7))); }
+void ret(Asm& a) { a.u8(0xC3); }
+
+// --- control flow (label based) --------------------------------------------
+int callL(Asm& a) { a.u8(0xE8); size_t s = a.n(); a.u32(0); int id = a.newLabel(); a.addRel(s, id); return id; }
+int jmpL(Asm& a)  { a.u8(0xE9); size_t s = a.n(); a.u32(0); int id = a.newLabel(); a.addRel(s, id); return id; }
+int jzL(Asm& a)   { a.u8(0x0F); a.u8(0x84); size_t s = a.n(); a.u32(0); int id = a.newLabel(); a.addRel(s, id); return id; }
+int jnzL(Asm& a)  { a.u8(0x0F); a.u8(0x85); size_t s = a.n(); a.u32(0); int id = a.newLabel(); a.addRel(s, id); return id; }
+int jaeL(Asm& a)  { a.u8(0x0F); a.u8(0x83); size_t s = a.n(); a.u32(0); int id = a.newLabel(); a.addRel(s, id); return id; }
+int jbeL(Asm& a)  { a.u8(0x0F); a.u8(0x86); size_t s = a.n(); a.u32(0); int id = a.newLabel(); a.addRel(s, id); return id; }
+
+// --- standard block frame --------------------------------------------------
+// push rbx/rbp/rsi/rdi then sub rsp,frame. frame % 16 == 8 keeps rsp 16 byte
+// aligned for calls into the OS.
+enum { FRAME_DEFAULT = 0x68, FRAME_BIG = 0x528 };
+void prologue(Asm& a, uint32_t frame) { pushR64(a, RBX); pushR64(a, RBP); pushR64(a, RSI); pushR64(a, RDI); subRspImm(a, frame); }
+void prologue(Asm& a) { prologue(a, FRAME_DEFAULT); }
+void epilogue(Asm& a, uint32_t frame) { addRspImm(a, frame); popR64(a, RDI); popR64(a, RSI); popR64(a, RBP); popR64(a, RBX); ret(a); }
+void epilogue(Asm& a) { epilogue(a, FRAME_DEFAULT); }
+void retVal(Asm& a, uint32_t v) { movRI32(a, RAX, v); epilogue(a); }
+void retValBig(Asm& a, uint32_t v) { movRI32(a, RAX, v); epilogue(a, FRAME_BIG); }
+
+// frame slots
+// Stack slots below the four pushed non-volatiles. SL_ARG5 is the 5th
+// *argument* slot at a call site: by the Windows x64 ABI the caller places
+// arg5 at [rsp+0x20] and arg6 at [rsp+0x28] (verified against GCC output).
+// It lived at 0x28 for a while - one slot too high - so NtQueryInformationProcess
+// read its ReturnLength pointer from the uninitialized 0x20 slot instead: the
+// kernel then wrote through whatever stale stack value it found there. When
+// that value was a bad pointer the API call silently failed (every debug-port
+// check read its zero-initialized result and reported "clean"); when it was a
+// writable leftover the write corrupted the caller's frame and the process
+// crashed later in unrelated code.
+enum { SL_A = 0x00, SL_B = 0x08, SL_D = 0x18, SL_CTX = 0x20, SL_ARG5 = 0x20 };
+enum { CTX_SIZE = 0x4D0, CTX_CONTEXTFLAGS = 0x30, CTX_DR0 = 0x48 };
+enum { CTX_DEBUG_REGISTERS = 0x00100010 };
+
+// ---------------------------------------------------------------------------
+// export resolver
+// uintptr_t np_resolve(uint32_t ror13_hash)   (arg in ecx, result in rax)
+//
+// Walks PEB->Ldr->InLoadOrderModuleList, then each module's export directory
+// (IMAGE_DIRECTORY_ENTRY_EXPORT = optional header + 0x70 in PE32+). Exported
+// names are folded with ROR13 and compared against the requested hash.
+// Returns 0 when nothing matches. Preserves every non volatile register.
+//
+// register plan:
+//   r10 = requested hash      r11 = PEB->Ldr        r13 = &InLoadOrderModuleList
+//   rsi = current entry       r14 = module base     r15 = export directory VA
+//   r12 = names left          rdi = names array     rbx = name RVA
+//   rbp = folded hash         rax/rcx/rdx = scratch
+// ---------------------------------------------------------------------------
+void emitResolver(Asm& a) {
+    pushR64(a, RBX); pushR64(a, RBP); pushR64(a, RSI); pushR64(a, RDI);
+    pushR64(a, R12); pushR64(a, R13); pushR64(a, R14); pushR64(a, R15);
+
+    movRR32(a, R10, RCX);                                     // r10d = requested hash
+    a.u8(0x65); a.u8(0x48); a.u8(0x8B); a.u8(0x04); a.u8(0x25); a.u32(0x60);   // mov rax, gs:[0x60]
+    movR64BaseDisp(a, R11, RAX, 0x18);                        // r11 = PEB->Ldr
+    leaR64BaseDisp(a, R13, R11, 0x10);                        // r13 = &InLoadOrderModuleList
+    movR64BaseDisp(a, RSI, R13, 0);                           // rsi = first Flink
+
+    int l_loop     = a.newLabel();
+    int l_nameloop = a.newLabel();
+    int l_hashloop = a.newLabel();
+    int l_hashdone = a.newLabel();
+    int l_found    = a.newLabel();
+    int l_nextname = a.newLabel();
+    int l_nextmod  = a.newLabel();
+    int l_done     = a.newLabel();
+    int l_end      = a.newLabel();
+
+    a.mark(l_loop);
+    cmpRR64(a, RSI, R13);                                     // wrapped back to the head?
+    { int b = jzL(a); a.relLabel.back() = l_done; (void)b; }
+    movR64BaseDisp(a, R14, RSI, 0x30);                        // r14 = DllBase
+    testRR64(a, R14, R14);
+    { int b = jzL(a); a.relLabel.back() = l_nextmod; (void)b; }
+
+    movR32BaseDisp(a, RDX, R14, 0x3C);                        // e_lfanew
+    leaR64BaseIndex1(a, R15, R14, RDX);                       // r15 = NT headers
+    movR32BaseDisp(a, RAX, R15, 0x18);                        // OptionalHeader.Magic
+    andRI32(a, RAX, 0xFFFF);                                  // field is a WORD
+    cmpRI32(a, RAX, 0x20B);                                   // PE32+ only
+    { int b = jnzL(a); a.relLabel.back() = l_nextmod; (void)b; }
+    movR32BaseDisp(a, R15, R15, 0x88);                        // DataDirectory[0].VirtualAddress
+    testRR32(a, R15, R15);
+    { int b = jzL(a); a.relLabel.back() = l_nextmod; (void)b; }
+    addRR64(a, R15, R14);                                     // r15 = export directory VA
+    movR32BaseDisp(a, R12, R15, 0x18);                        // NumberOfNames
+    testRR32(a, R12, R12);
+    { int b = jzL(a); a.relLabel.back() = l_nextmod; (void)b; }
+    movR32BaseDisp(a, RDI, R15, 0x20);                        // AddressOfNames RVA
+    addRR64(a, RDI, R14);                                     // rdi = names array
+
+    a.mark(l_nameloop);
+    movR32BaseDisp(a, RBX, RDI, 0);                           // ebx = name RVA
+    a.u8(0x48); a.u8(0x83); a.u8(0xC7); a.u8(0x04);           // add rdi, 4
+    testRR32(a, RBX, RBX);
+    { int b = jzL(a); a.relLabel.back() = l_nextname; (void)b; }
+    leaR64BaseIndex1(a, RDX, R14, RBX);                       // rdx = image + name
+    xorRR32(a, RBP, RBP);                                     // ebp = 0
+
+    a.mark(l_hashloop);
+    movzxR32ByteBaseDisp(a, RAX, RDX, 0);                     // eax = *name
+    testRR32(a, RAX, RAX);
+    { int b = jzL(a); a.relLabel.back() = l_hashdone; (void)b; }
+    incR64(a, RDX);
+    movRR32(a, RCX, RBP);
+    shrRI32(a, RCX, 13);
+    shlRI32(a, RBP, 19);
+    orRR32(a, RBP, RCX);
+    a.u8(0x01); a.u8(0xC5);                                   // add ebp, eax
+    { int b = jmpL(a); a.relLabel.back() = l_hashloop; (void)b; }
+
+    a.mark(l_hashdone);
+    cmpRR32(a, RBP, R10);
+    { int b = jzL(a); a.relLabel.back() = l_found; (void)b; }
+
+    a.mark(l_nextname);
+    decR32(a, R12);
+    { int b = jnzL(a); a.relLabel.back() = l_nameloop; (void)b; }
+
+    a.mark(l_nextmod);
+    movR64BaseDisp(a, RSI, RSI, 0);                           // rsi = rsi->Flink
+    { int b = jmpL(a); a.relLabel.back() = l_loop; (void)b; }
+
+    // ---- found: AddressOfFunctions[AddressOfNameOrdinals[i]] ----
+    a.mark(l_found);
+    movR32BaseDisp(a, RCX, R15, 0x20);                        // AddressOfNames RVA
+    addRR64(a, RCX, R14);                                     // rcx = names base
+    a.u8(0x48); a.u8(0x8D); a.u8(0x47); a.u8(0xFC);           // lea rax, [rdi-4]
+    subRR64(a, RAX, RCX);
+    shrRI64(a, RAX, 2);                                       // rax = name index
+    movR32BaseDisp(a, RDX, R15, 0x24);                        // AddressOfNameOrdinals RVA
+    addRR64(a, RDX, R14);                                     // rdx = ordinals base
+    movR32BaseIndex2(a, RAX, RDX, RAX);                       // eax = ordinal
+    movR32BaseDisp(a, RDX, R15, 0x1C);                        // AddressOfFunctions RVA
+    addRR64(a, RDX, R14);                                     // rdx = functions base
+    movR32BaseIndex4(a, RAX, RDX, RAX);                       // eax = function RVA
+    testRR32(a, RAX, RAX);
+    { int b = jzL(a); a.relLabel.back() = l_nextmod; (void)b; }
+    addRR64(a, RAX, R14);                                     // rax = function VA
+    { int b = jmpL(a); a.relLabel.back() = l_end; (void)b; }
+
+    a.mark(l_done);
+    xorRR32(a, RAX, RAX);
+
+    a.mark(l_end);
+    popR64(a, R15); popR64(a, R14); popR64(a, R13); popR64(a, R12);
+    popR64(a, RDI); popR64(a, RSI); popR64(a, RBP); popR64(a, RBX);
+    ret(a);
+}
+
+// mov ecx, hash ; call resolver ; rax = fn or 0
+// The returned label must be marked (and emitResolver() emitted) at the end
+// of the enclosing function, otherwise the call target resolves to offset 0
+// and the block recurses into itself until the stack overflows.
+int resolveInto(Asm& a, uint32_t hash) {
+    movRI32(a, RCX, hash);
+    return callL(a);
+}
+
+// ---------------------------------------------------------------------------
+// CPUID vendor tags ("VMwareVMware" ...) packed as two little endian qwords
+// ---------------------------------------------------------------------------
+uint64_t le64(const uint8_t* p) { uint64_t v = 0; for (int i = 0; i < 8; i++) v |= (uint64_t)p[i] << (8 * i); return v; }
+struct VmTag { uint64_t lo; uint64_t hi; };
+VmTag makeTag(const char* s) {
+    uint8_t buf[16];
+    std::memset(buf, 0, sizeof(buf));
+    size_t n = std::strlen(s);
+    if (n > 16) n = 16;
+    std::memcpy(buf, s, n);
+    VmTag t; t.lo = le64(buf); t.hi = le64(buf + 8);
+    return t;
+}
+
+// ===========================================================================
+// individual checks
+// ===========================================================================
+
+// PEB->BeingDebugged (gs:[0x60] -> BYTE[2])
+std::vector<uint8_t> genIsDebuggerPresent() {
+    Asm a;
+    prologue(a);
+    a.u8(0x65); a.u8(0x48); a.u8(0x8B); a.u8(0x04); a.u8(0x25); a.u32(0x60);  // mov rax, gs:[0x60]
+    movzxR32ByteBaseDisp(a, RAX, RAX, 2);
+    testRR32(a, RAX, RAX);
+    int l_clean = jzL(a);
+    retVal(a, 1);
+    a.mark(l_clean);
+    retVal(a, 0);
+    a.resolve();
+    return a.b;
+}
+
+// PEB->NtGlobalFlag (gs:[0x60] + 0xBC): FLG_HEAP_ENABLE_TAIL_CHECK |
+// FLG_HEAP_ENABLE_FREE_CHECK | FLG_HEAP_VALIDATE_PARAMETERS (0x70)
+std::vector<uint8_t> genPEBCheck() {
+    Asm a;
+    prologue(a);
+    a.u8(0x65); a.u8(0x48); a.u8(0x8B); a.u8(0x04); a.u8(0x25); a.u32(0x60);
+    movR32BaseDisp(a, RAX, RAX, 0xBC);
+    andRI32(a, RAX, 0x70);
+    cmpRI32(a, RAX, 0x70);
+    int l_clean = jnzL(a);
+    retVal(a, 1);
+    a.mark(l_clean);
+    retVal(a, 0);
+    a.resolve();
+    return a.b;
+}
+
+// PEB->ProcessHeap: ForceFlags != 0, or Flags missing HEAP_GROWABLE (0x2)
+std::vector<uint8_t> genHeapCheck() {
+    Asm a;
+    prologue(a);
+    a.u8(0x65); a.u8(0x48); a.u8(0x8B); a.u8(0x04); a.u8(0x25); a.u32(0x60);
+    movR64BaseDisp(a, RAX, RAX, 0x30);                        // PEB->ProcessHeap
+    testRR64(a, RAX, RAX);
+    int l_clean = jzL(a);
+    movR32BaseDisp(a, RCX, RAX, 0x74);                        // _HEAP.ForceFlags
+    testRR32(a, RCX, RCX);
+    int l_det = jnzL(a);
+    movR32BaseDisp(a, RCX, RAX, 0x70);                        // _HEAP.Flags
+    a.u8(0xF7); a.u8(0xC1); a.u32(0x00000002);                // test ecx, HEAP_GROWABLE
+    int l_clean2 = jnzL(a);
+    a.mark(l_det);
+    retVal(a, 1);
+    a.mark(l_clean); a.mark(l_clean2);
+    retVal(a, 0);
+    a.resolve();
+    return a.b;
+}
+
+// NtQueryInformationProcess: ProcessDebugPort(7) / ProcessDebugFlags(0x1F) /
+// ProcessDebugObjectHandle(0x1E). Returns 2 when ntdll cannot be resolved.
+std::vector<uint8_t> genNtQueryInfoProcess() {
+    Asm a;
+    prologue(a);
+    int l_res = resolveInto(a, H_NtQueryInformationProcess);
+    testRR64(a, RAX, RAX);
+    int l_unavail = jzL(a);
+    movRR64(a, RBX, RAX);
+
+    // ProcessDebugPort: non zero port means a debugger is attached
+    movRspDispImm64(a, SL_A, 0);
+    movRspDisp32Imm32(a, SL_B, 0);
+    movRI64(a, RCX, (uint64_t)-1);                            // NtCurrentProcess()
+    movRI32(a, RDX, 7);
+    leaR64RspDisp(a, R8, SL_A);
+    movRI32(a, R9, 8);
+    leaR64RspDisp(a, RAX, SL_B);
+    movRspDispR64(a, SL_ARG5, RAX);
+    callR64(a, RBX);
+    movR64RspDisp(a, RAX, SL_A);
+    testRR64(a, RAX, RAX);
+    int l_det = jnzL(a);
+
+    // ProcessDebugFlags: 0 means the process is being debugged
+    movRspDispImm64(a, SL_A, 1);
+    movRspDisp32Imm32(a, SL_B, 0);
+    movRI64(a, RCX, (uint64_t)-1);
+    movRI32(a, RDX, 0x1F);
+    leaR64RspDisp(a, R8, SL_A);
+    movRI32(a, R9, 4);
+    leaR64RspDisp(a, RAX, SL_B);
+    movRspDispR64(a, SL_ARG5, RAX);
+    callR64(a, RBX);
+    movR32RspDisp(a, RAX, SL_A);
+    testRR32(a, RAX, RAX);
+    int l_det2 = jzL(a);
+
+    // ProcessDebugObjectHandle: non zero handle means a debugger is attached
+    movRspDispImm64(a, SL_A, 0);
+    movRspDisp32Imm32(a, SL_B, 0);
+    movRI64(a, RCX, (uint64_t)-1);
+    movRI32(a, RDX, 0x1E);
+    leaR64RspDisp(a, R8, SL_A);
+    movRI32(a, R9, 8);
+    leaR64RspDisp(a, RAX, SL_B);
+    movRspDispR64(a, SL_ARG5, RAX);
+    callR64(a, RBX);
+    movR64RspDisp(a, RAX, SL_A);
+    testRR64(a, RAX, RAX);
+    int l_det3 = jnzL(a);
+    retVal(a, 0);
+
+    a.mark(l_det); a.mark(l_det2); a.mark(l_det3);
+    retVal(a, 1);
+    a.mark(l_unavail);
+    retVal(a, 2);
+    a.mark(l_res);
+    emitResolver(a);
+    a.resolve();
+    return a.b;
+}
+
+// GetThreadContext(GetCurrentThread(), CONTEXT_DEBUG_REGISTERS): Dr0-Dr3
+std::vector<uint8_t> genHardwareBreakpointCheck() {
+    Asm a;
+    prologue(a, FRAME_BIG);
+    int l_res = resolveInto(a, H_GetThreadContext);
+    testRR64(a, RAX, RAX);
+    int l_unavail = jzL(a);
+    movRR64(a, RBX, RAX);
+
+    leaR64RspDisp(a, RDI, SL_CTX);
+    xorRR32(a, RAX, RAX);
+    movRI32(a, RCX, CTX_SIZE / 8);
+    repStosq(a);                                              // zero the CONTEXT
+    movRspDisp32Imm32(a, SL_CTX + CTX_CONTEXTFLAGS, CTX_DEBUG_REGISTERS);
+    movRI64(a, RCX, (uint64_t)-2);                            // GetCurrentThread() pseudo handle
+    leaR64RspDisp(a, RDX, SL_CTX);
+    callR64(a, RBX);
+    testRR32(a, RAX, RAX);
+    int l_unavail3 = jzL(a);
+
+    movR64RspDisp(a, RAX, SL_CTX + CTX_DR0);
+    movR64RspDisp(a, RCX, SL_CTX + CTX_DR0 + 8);
+    orRR64(a, RAX, RCX);
+    movR64RspDisp(a, RCX, SL_CTX + CTX_DR0 + 16);
+    orRR64(a, RAX, RCX);
+    movR64RspDisp(a, RCX, SL_CTX + CTX_DR0 + 24);
+    orRR64(a, RAX, RCX);
+    testRR64(a, RAX, RAX);
+    int l_det = jnzL(a);
+    retValBig(a, 0);
+
+    a.mark(l_det);
+    retValBig(a, 1);
+    a.mark(l_unavail); a.mark(l_unavail3);
+    retValBig(a, 2);
+    a.mark(l_res);
+    emitResolver(a);
+    a.resolve();
+    return a.b;
+}
+
+// RDTSC single step detection: the smallest of eight back to back deltas.
+std::vector<uint8_t> genTimingCheck() {
+    Asm a;
+    prologue(a);
+    movRI64(a, RSI, 0xFFFFFFFFFFFFFFFFULL);                   // rsi = best
+    movRI32(a, RBP, 8);
+    int l_loop = a.newLabel();
+    a.mark(l_loop);
+    rdtsc(a);
+    shlRI64(a, RDX, 32);
+    orRR64(a, RAX, RDX);
+    movRR64(a, RDI, RAX);                                     // rdi = t0
+    rdtsc(a);
+    shlRI64(a, RDX, 32);
+    orRR64(a, RAX, RDX);
+    subRR64(a, RAX, RDI);                                     // rax = delta
+    cmpRR64(a, RAX, RSI);
+    int l_skip = jaeL(a);
+    movRR64(a, RSI, RAX);
+    a.mark(l_skip);
+    decR32(a, RBP);
+    int l_back = jnzL(a);
+    a.relLabel.back() = l_loop;                               // loop while the counter lasts
+    a.mark(l_back);
+    movRI64(a, RAX, 8192);                                    // calibrated threshold
+    cmpRR64(a, RSI, RAX);
+    int l_clean = jbeL(a);
+    retVal(a, 1);
+    a.mark(l_clean);
+    retVal(a, 0);
+    a.resolve();
+    return a.b;
+}
+
+// CPUID hypervisor: leaf 1 ECX bit 31 plus the leaf 0x40000000 vendor string.
+// Microsoft Hyper-V is allowed on purpose (VBS on physical hosts reports it).
+std::vector<uint8_t> genCPUIDCheck() {
+    Asm a;
+    prologue(a);
+    movRI32(a, RAX, 1);
+    xorRR32(a, RCX, RCX);
+    cpuid(a);
+    a.u8(0xF7); a.u8(0xC1); a.u32(0x80000000);                // test ecx, 0x80000000
+    int l_clean = jzL(a);
+
+    movRI32(a, RAX, 0x40000000);
+    xorRR32(a, RCX, RCX);
+    cpuid(a);
+    testRR32(a, RAX, RAX);
+    int l_clean2 = jzL(a);
+    movRspDispImm64(a, SL_D + 8, 0);                          // zero the tail of the 16 byte vendor buffer
+    movRspDispR32(a, SL_D + 0, RBX);
+    movRspDispR32(a, SL_D + 4, RCX);
+    movRspDispR32(a, SL_D + 8, RDX);
+
+    const VmTag tags[] = {
+        makeTag("VMwareVMware"),
+        makeTag("KVMKVMKVM"),
+        makeTag("XenVMMXenVMM"),
+        makeTag("VBoxVBoxVBox"),
+        makeTag("prl hyperv  "),
+        makeTag("bhyve bhyve "),
+    };
+    std::vector<int> hits;
+    for (const VmTag& t : tags) {
+        movR64RspDisp(a, RAX, SL_D);
+        movRI64(a, RCX, t.lo);
+        cmpRR64(a, RAX, RCX);
+        int l_next = jnzL(a);
+        movR64RspDisp(a, RAX, SL_D + 8);
+        movRI64(a, RCX, t.hi);
+        cmpRR64(a, RAX, RCX);
+        int l_next2 = jnzL(a);
+        hits.push_back(jmpL(a));
+        a.mark(l_next); a.mark(l_next2);
+    }
+    retVal(a, 0);
+    for (int l : hits) a.mark(l);
+    retVal(a, 1);
+    a.mark(l_clean); a.mark(l_clean2);
+    retVal(a, 0);
+    a.resolve();
+    return a.b;
+}
+
+// ---------------------------------------------------------------------------
+// loaded module name check (PEB Ldr InLoadOrderModuleList)
+// ---------------------------------------------------------------------------
+static const char kBadModules[] =
+    "SandboxieDll\0" "SBIEDLL\0" "api_log\0"
+    "vmcheck\0" "wpesype\0" "dirwatch\0"
+    "dbgeng\0" "dbgmodel\0"
+    "procmon\0" "procmon64\0" "processhacker\0" "frida\0"
+    "wxwork\0" "wpscloudsvr\0" "salamand\0"
+    "lilith\0" "sandbox\0" "xworm\0" "antivm\0"
+    "x64dbg\0" "x32dbg\0" "windbg\0" "ollydbg\0"
+    "cheatengine\0" "syser\0" "apimonitor\0" "wireshark\0"
+    "dumpcap\0" "tcpview\0" "procexp\0" "ksdebug\0"
+    "cuckoo\0" "joebox\0";
+
+bool WidePrefixCI(const wchar_t* name, const char* prefix, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        wchar_t c = name[i];
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+        char p = prefix[i];
+        if (p >= 'A' && p <= 'Z') p = static_cast<char>(p - 'A' + 'a');
+        if (c != static_cast<wchar_t>(static_cast<unsigned char>(p))) return false;
+    }
+    return true;
+}
+
+bool CheckBadModules() {
+    const uint8_t* peb = reinterpret_cast<const uint8_t*>(__readgsqword(0x60));
+    if (!peb) return false;
+    const uint8_t* ldr = *reinterpret_cast<const uint8_t* const*>(peb + 0x18);
+    if (!ldr) return false;
+    // The protected image itself is never evidence: an application whose own
+    // name happens to start with "sandbox" must not trip here.
+    const void* self_image = *reinterpret_cast<const void* const*>(peb + 0x10);
+    const uint8_t* head = ldr + 0x10;
+    const uint8_t* cur = *reinterpret_cast<const uint8_t* const*>(head);
+    while (cur != head) {
+        if (*reinterpret_cast<const void* const*>(cur + 0x30) != self_image) {
+            const uint16_t len_bytes = *reinterpret_cast<const uint16_t*>(cur + 0x58);
+            const wchar_t* name = *reinterpret_cast<const wchar_t* const*>(cur + 0x60);
+            if (name && len_bytes) {
+                const size_t len = len_bytes >> 1;
+                for (const char* bad = kBadModules; *bad;) {
+                    const size_t blen = std::strlen(bad);
+                    if (blen <= len && WidePrefixCI(name, bad, blen)) return true;
+                    bad += blen + 1;
+                }
+            }
+        }
+        cur = *reinterpret_cast<const uint8_t* const*>(cur);
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// executable-memory runner for emitted blocks
+// ---------------------------------------------------------------------------
+using BlockFn = uint32_t (WINAPI*)();
+
+uint32_t RunBlock(const std::vector<uint8_t>& code) {
+    if (code.empty()) return 2;
+    void* mem = VirtualAlloc(nullptr, code.size(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem) return 2;
+    std::memcpy(mem, code.data(), code.size());
+    DWORD old_protect = 0;
+    if (!VirtualProtect(mem, code.size(), PAGE_EXECUTE_READ, &old_protect)) {
+        VirtualFree(mem, 0, MEM_RELEASE);
+        return 2;
+    }
+    FlushInstructionCache(GetCurrentProcess(), mem, code.size());
+    const uint32_t result = reinterpret_cast<BlockFn>(mem)();
+    VirtualFree(mem, 0, MEM_RELEASE);
+    return result;
+}
+
+bool RunCheck(const std::vector<uint8_t>& code) {
+    return RunBlock(code) == 1;
+}
+
+} // namespace
+
+// ===========================================================================
+// public bool API
+// ===========================================================================
+bool IsDebuggerDetected() {
+    return CheckBadModules() ||
+           RunCheck(genIsDebuggerPresent()) || RunCheck(genPEBCheck()) ||
+           RunCheck(genHeapCheck()) || RunCheck(genNtQueryInfoProcess()) ||
+           RunCheck(genHardwareBreakpointCheck()) || RunCheck(genTimingCheck());
+}
+
+bool IsVirtualMachineDetected() {
+    return RunCheck(genCPUIDCheck());
+}
+
+} // namespace np

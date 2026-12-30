@@ -15,6 +15,7 @@ option(PACKGO_CONSOLE "Build PackGo as a console application (debugging only)." 
 set(PACKGO_OUTPUT_NAME "PackGo" CACHE STRING "Output name of the launcher executable")
 
 set(BOOTSTRAP_HEADER "${CMAKE_CURRENT_BINARY_DIR}/bootstrap_code.h")
+set(QVM_HEADER "${CMAKE_CURRENT_BINARY_DIR}/qvm_code.h")
 
 add_custom_command(
 	OUTPUT ${BOOTSTRAP_HEADER}
@@ -26,15 +27,32 @@ add_custom_command(
 		${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_bootstrap.py
 	COMMENT "Embedding PackGo bootstrap")
 
+add_custom_command(
+	OUTPUT ${QVM_HEADER}
+	COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/build_qvm.py
+		--lcc ${CMAKE_CURRENT_SOURCE_DIR}/third_party/q3vm/bin/win32/lcc.exe
+		--q3asm ${CMAKE_CURRENT_SOURCE_DIR}/third_party/q3vm/bin/win32/q3asm.exe
+		--source ${CMAKE_CURRENT_SOURCE_DIR}/qvm/packgo_guard.c
+		--syscalls ${CMAKE_CURRENT_SOURCE_DIR}/qvm/packgo_guard_syscalls.asm
+		--out ${QVM_HEADER}
+		--work ${CMAKE_CURRENT_BINARY_DIR}/qvm
+	DEPENDS
+		${CMAKE_CURRENT_SOURCE_DIR}/qvm/packgo_guard.c
+		${CMAKE_CURRENT_SOURCE_DIR}/qvm/packgo_guard_syscalls.asm
+		${CMAKE_CURRENT_SOURCE_DIR}/tools/build_qvm.py
+	COMMENT "Building embedded q3vm bytecode")
+
 if(PACKGO_CONSOLE)
-	add_executable(PackGo PackGo.cpp ${BOOTSTRAP_HEADER})
+	add_executable(PackGo PackGo.cpp third_party/anti_debug.cpp third_party/q3vm/vm.c ${BOOTSTRAP_HEADER} ${QVM_HEADER})
 	target_compile_definitions(PackGo PRIVATE PACKGO_CONSOLE)
 else()
-	add_executable(PackGo WIN32 PackGo.cpp ${BOOTSTRAP_HEADER})
+	add_executable(PackGo WIN32 PackGo.cpp third_party/anti_debug.cpp third_party/q3vm/vm.c ${BOOTSTRAP_HEADER} ${QVM_HEADER})
 endif()
 
 set_target_properties(PackGo PROPERTIES OUTPUT_NAME "${PACKGO_OUTPUT_NAME}")
-target_include_directories(PackGo PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_include_directories(PackGo PRIVATE ${CMAKE_CURRENT_BINARY_DIR}
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party/q3vm)
 
 set(PACK_CORE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/pack_code.h")
 add_custom_command(
@@ -54,7 +72,7 @@ add_executable(packgo_pack packer/packgo_pack.cpp packer/packgo_icon.cpp
 target_include_directories(packgo_pack PRIVATE ${CMAKE_CURRENT_BINARY_DIR}
 	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 
-target_link_libraries(PackGo PRIVATE shell32 user32 ole32 bcrypt)
+target_link_libraries(PackGo PRIVATE shell32 user32 ole32)
 target_link_libraries(packgo_pack PRIVATE shell32 user32 advapi32)
 
 if(CMAKE_GENERATOR MATCHES "Visual Studio")

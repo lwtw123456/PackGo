@@ -22,7 +22,7 @@
 #include "packgo_icon.h"
 
 #ifndef PACKGO_PACK_VERSION
-#define PACKGO_PACK_VERSION "1.4.1"
+#define PACKGO_PACK_VERSION "1.5.0"
 #endif
 
 namespace {
@@ -403,6 +403,10 @@ bool set_single_instance(const std::wstring &exe_path, std::wstring &message) {
     return set_marker_resource(exe_path, L"SINGLE_INSTANCE", L"single-instance", message);
 }
 
+bool set_anti_vm(const std::wstring &exe_path, std::wstring &message) {
+    return set_marker_resource(exe_path, L"ANTI_VM", L"anti-vm", message);
+}
+
 void print_usage() {
     printf("packgo %s\n", PACKGO_PACK_VERSION);
     printf("Build a self-contained PackGo project from a Python installation or venv.\n\n");
@@ -423,6 +427,7 @@ void print_usage() {
     printf("                         (relaunch elevated through UAC if needed)\n");
     printf("  --single-instance      allow only one running instance of the exe\n");
     printf("                         (later launches exit immediately)\n");
+    printf("  --anti-vm              exit with a message when started in a VM\n");
     printf("  --force                overwrite an existing output folder\n");
     printf("  --onefile              pack core into a compressed archive appended\n");
     printf("                         to the exe; extracts to a temp folder on\n");
@@ -493,6 +498,18 @@ int main() {
         }
         std::wstring message;
         if (!set_single_instance(raw[1], message)) {
+            report_error(message);
+            return 1;
+        }
+        return 0;
+    }
+    if (!raw.empty() && raw[0] == L"--set-anti-vm") {
+        if (raw.size() != 2) {
+            report_error(L"usage: packgo_pack.exe --set-anti-vm <exe>");
+            return 2;
+        }
+        std::wstring message;
+        if (!set_anti_vm(raw[1], message)) {
             report_error(message);
             return 1;
         }
