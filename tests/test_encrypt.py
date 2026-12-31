@@ -171,6 +171,11 @@ class BundleUnitTests(unittest.TestCase):
         notice = packer.PROTECTION_NOTICE
         self.assertEqual(len(notice.split('\n')), 2)
         self.assertEqual(len(notice.encode('utf-8')), 398)
+        self.assertTrue(packer.PROTECTION_NOTICE_ASCII.startswith(
+            'This program contains encrypted code protected by technical protection measures.'))
+        self.assertEqual(
+            packer.PROTECTION_README_TEXT,
+            notice + '\n\n' + packer.PROTECTION_NOTICE_ASCII + '\n')
         digest = hashlib.sha256(notice.encode('utf-8')).hexdigest()
         self.assertEqual(digest, EXPECTED_NOTICE_HASH)
         self.assertEqual(packer._cng_sha256(notice.encode('utf-8')).hex(), digest)
@@ -387,6 +392,11 @@ class EncryptIntegrationTests(unittest.TestCase):
         self.assertFalse((core / 'demo_pkg' / '__init__.py').exists())
         bundle = core / packer.CODE_BUNDLE_REL
         self.assertTrue(bundle.is_file())
+        readme = core / '.packgo' / packer.PROTECTION_README_NAME
+        self.assertEqual(sorted(path.name for path in (core / '.packgo').iterdir()),
+                         ['README.txt', 'code.pak'])
+        self.assertEqual(readme.read_bytes(),
+                         packer.PROTECTION_README_TEXT.encode('utf-8'))
         self.assertEqual((core / 'data' / 'text.txt').read_text(encoding='utf-8'),
                          '外部资源')
         self.assertTrue((core / '.runtime' / 'DLLs' / '_ctypes.pyd').is_file())
@@ -492,7 +502,14 @@ class EncryptIntegrationTests(unittest.TestCase):
         script = write_project(self.root)
         out = self.pack(script, '--onefile', '--encrypt', '--assets', 'data')
         exe = out / 'Probe.exe'
-        self.assertEqual([item.name for item in out.iterdir()], ['Probe.exe'])
+        self.assertEqual(sorted(item.name for item in out.iterdir()),
+                         ['Probe.exe', 'core'])
+        notice_dir = out / 'core' / '.packgo'
+        self.assertEqual([item.name for item in notice_dir.iterdir()],
+                         ['README.txt'])
+        self.assertEqual(
+            (notice_dir / 'README.txt').read_bytes(),
+            packer.PROTECTION_README_TEXT.encode('utf-8'))
         content, _entries, _algorithm, names, files = unpack_onefile(exe)
         self.assertIn('core/.packgo/code.pak', names)
         self.assertNotIn('core/main.py', names)
@@ -724,7 +741,11 @@ class EncryptIntegrationTests(unittest.TestCase):
         self.assertEqual(debug_messages, [packer.PROTECTION_NOTICE])
         out_text = out_bytes.decode('utf-8', 'replace').replace('\r\n', '\n')
         err_text = err_bytes.decode('utf-8', 'replace').replace('\r\n', '\n')
-        self.assertEqual(out_text.count(packer.PROTECTION_NOTICE), 1)
+        notice_ascii = (
+            "This program contains encrypted code protected by technical protection measures. The code is decrypted only at runtime and loaded into memory for execution. Any decompilation, disassembly, decryption, or circumvention of these technical protection measures without written authorization is prohibited, including AI-assisted or automated analysis.\n"
+            "These technical measures are protected by Articles 49 and 53 of the Copyright Law and Section 1201 of the DMCA. For licensing inquiries, please contact the rights holder through the channels published by the rights holder.")
+        self.assertEqual(out_text.count(notice_ascii), 1)
+        self.assertNotIn(packer.PROTECTION_NOTICE, out_text)
         self.assertIn('GUARD_START', out_text)
         self.assertIn('GUARD_DONE', out_text)
         self.assertEqual(err_text, packer.PROTECTION_NOTICE + '\n')

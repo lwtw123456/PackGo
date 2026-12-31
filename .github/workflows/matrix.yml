@@ -27,6 +27,10 @@ jobs:
       - run: python tools/run_packaged_matrix.py --version ${{ matrix.python }} --apps core dashboard --out matrix-results/core
       - name: Single-instance spawn regression
         run: python tools/run_packaged_matrix.py --version ${{ matrix.python }} --apps single --out matrix-results/single
+      - name: Onefile packaged core matrix
+        run: python tools/run_packaged_matrix.py --version ${{ matrix.python }} --apps core --onefile --out matrix-results/onefile
+      - name: Encrypted packaged core matrix
+        run: python tools/run_packaged_matrix.py --version ${{ matrix.python }} --apps core --encrypt --out matrix-results/encrypt
       - run: python tools/install_matrix_gui.py --version ${{ matrix.python }}
       - name: Verify Qt widgets in both packaging profiles
         run: |

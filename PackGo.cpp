@@ -754,6 +754,48 @@ int EnsureRuntimePth(const std::wstring &runtime)
 }
 
 
+void ReportRuntimePthError(const std::wstring &runtime, int result)
+{
+    std::wstring path = Join(runtime, L"python*._pth");
+    WIN32_FIND_DATAW info;
+    HANDLE find = ::FindFirstFileW(path.c_str(), &info);
+    if (find != INVALID_HANDLE_VALUE)
+    {
+        path = Join(runtime, info.cFileName);
+        ::FindClose(find);
+    }
+    std::wstring message;
+    if (result == 2)
+    {
+        message = L"PackGo 启动失败：运行环境缺少运行时配置文件：\n" + path +
+                  L"\n\n请重新打包程序，或确认 core\\.runtime 目录完整。";
+    }
+    else
+    {
+        message = L"PackGo 启动失败：无法更新运行时配置文件：\n" + path +
+                  L"\n\n请检查 core\\.runtime 目录的写入权限；"
+                  L"若程序位于只读目录，请复制到可写目录后重试。";
+    }
+    HANDLE err = ::GetStdHandle(STD_ERROR_HANDLE);
+    bool printed = false;
+    if (err != NULL && err != INVALID_HANDLE_VALUE)
+    {
+        std::string text = WideToUtf8(message);
+        text += "\n";
+        DWORD written = 0;
+        printed = ::WriteFile(err, text.data(), (DWORD)text.size(), &written, NULL) != FALSE &&
+                  written > 0;
+    }
+#if !defined(PACKGO_NO_MESSAGEBOX)
+    if (!printed)
+    {
+        ::MessageBoxW(NULL, message.c_str(), L"PackGo - startup failed",
+                      MB_OK | MB_ICONERROR);
+    }
+#endif
+}
+
+
 void PrepareScripts(const std::wstring &data, const std::wstring &runtime,
                     const std::wstring &scripts)
 {
@@ -2723,7 +2765,7 @@ VOID CALLBACK DebuggerGuardCallback(PVOID, BOOLEAN)
     }
     const char *notice = PACKGO_PROTECTION_NOTICE;
     WriteProtectionLine(notice, stderr, STD_ERROR_HANDLE);
-    WriteProtectionLine(notice, stdout, STD_OUTPUT_HANDLE);
+    WriteProtectionLine(PACKGO_PROTECTION_NOTICE_ASCII, stdout, STD_OUTPUT_HANDLE);
     std::wstring wide = Utf8ToWide(notice);
     wide += L"\n";
     ::OutputDebugStringW(wide.c_str());
@@ -2887,7 +2929,12 @@ bool PackGo::CheckEnviron(const wchar_t *data_dir)
     packgo::SetEnv(L"PACKGO_VERSION", PACKGO_VERSION_TEXT);
 
 
-    packgo::EnsureRuntimePth(_runtime);
+    int pth_result = packgo::EnsureRuntimePth(_runtime);
+    if (pth_result < 0 || pth_result == 2)
+    {
+        packgo::ReportRuntimePthError(_runtime, pth_result);
+        return false;
+    }
     return true;
 }
 

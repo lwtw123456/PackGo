@@ -14,6 +14,7 @@ import posixpath
 import re
 import shutil
 import site
+import stat
 import struct
 import subprocess
 import sys
@@ -1907,12 +1908,159 @@ def log(message=""):
     print(message, flush=True)
 
 
-def discard_output(out_dir, code, message):
-    log("error: " + str(message))
+def cleanup_output(out_dir):
     if out_dir and os.path.isdir(out_dir):
         shutil.rmtree(out_dir, ignore_errors=True)
         log("  ! partial output removed: %s" % out_dir)
+
+
+def discard_output(out_dir, code, message):
+    log("error: " + str(message))
+    cleanup_output(out_dir)
     return code
+
+
+def output_stats(out_dir):
+    count = total = 0
+    folders = [out_dir]
+    while folders:
+        with os.scandir(folders.pop()) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    folders.append(entry.path)
+                else:
+                    count += 1
+                    total += entry.stat().st_size
+    return count, total
+
+
+def _is_reparse_point(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attrs = getattr(info, "st_file_attributes", 0)
+    flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(flag and (attrs & flag))
+
+
+def _resolved_norm(path):
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+
+
+def _path_within(parent, child):
+    parent = _resolved_norm(parent)
+    child = _resolved_norm(child)
+    try:
+        return os.path.normcase(os.path.commonpath([parent, child])) == parent
+    except ValueError:
+        return False
+
+
+def _is_filesystem_root(path):
+    norm = os.path.normcase(os.path.normpath(path))
+    _drive, tail = os.path.splitdrive(norm)
+    return os.path.dirname(norm) == norm or not tail.strip("\\/")
+
+
+def _protected_output_roots(script):
+    roots = [("user home", os.path.expanduser("~")),
+             ("current directory", os.getcwd()),
+             ("entry script", script),
+             ("Python runtime", sys.prefix),
+             ("Python runtime", getattr(sys, "base_prefix", "")),
+             ("Python runtime", sys.exec_prefix),
+             ("Python runtime", getattr(sys, "base_exec_prefix", "")),
+             ("Python executable", sys.executable)]
+    for name, label in (("SystemRoot", "system directory"),
+                        ("windir", "system directory"),
+                        ("ProgramFiles", "Program Files"),
+                        ("ProgramFiles(x86)", "Program Files"),
+                        ("ProgramData", "ProgramData"),
+                        ("USERPROFILE", "user profile"),
+                        ("APPDATA", "application data"),
+                        ("LOCALAPPDATA", "application data"),
+                        ("PUBLIC", "public directory")):
+        value = os.environ.get(name)
+        if value:
+            roots.append((label, value))
+    home = os.path.expanduser("~")
+    if home:
+        for name in ("Desktop", "Documents", "Downloads", "Pictures",
+                     "Videos", "Music"):
+            roots.append(("user " + name.lower(), os.path.join(home, name)))
+    return [(label, path) for label, path in roots if path]
+
+
+def force_delete_refusal(out_dir, script):
+    candidate = _resolved_norm(out_dir)
+    if _is_filesystem_root(candidate):
+        return "refusing to remove filesystem root: %s" % candidate
+    for label, path in _protected_output_roots(script):
+        root = _resolved_norm(path)
+        if _path_within(candidate, root):
+            return ("refusing to remove protected output directory: %s "
+                    "(%s: %s)" % (out_dir, label, root))
+    return None
+
+
+def describe_existing_output(out_dir):
+    files = folders = total = 0
+    sample = []
+    try:
+        with os.scandir(out_dir) as entries:
+            for entry in entries:
+                if len(sample) < 16:
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                        if not is_dir and _is_reparse_point(entry.path):
+                            is_dir = entry.is_dir()
+                    except OSError:
+                        is_dir = False
+                    sample.append(entry.name + ("/" if is_dir else ""))
+    except OSError:
+        return 0, 0, 0, []
+    stack = [out_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if _is_reparse_point(entry.path):
+                            if entry.is_dir():
+                                folders += 1
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            folders += 1
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            files += 1
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return files, folders, total, sorted(sample)
+
+
+def preview_existing_output(out_dir):
+    display = os.path.abspath(out_dir)
+    resolved = os.path.realpath(display)
+    files, folders, total, sample = describe_existing_output(display)
+    log("existing output folder: %s" % display)
+    if os.path.normcase(resolved) != os.path.normcase(display):
+        log("  resolves to: %s" % resolved)
+    log("  contents: %d files, %d folders, %.1f MB" % (
+        files, folders, total / 1048576.0))
+    if sample:
+        shown = sample[:8]
+        line = "  top-level: " + ", ".join(shown)
+        if len(sample) > len(shown):
+            line += " ..."
+        log(line)
 
 
 def ensure_dir(path):
@@ -3028,6 +3176,19 @@ def split_asset_specs(values):
     return specs
 
 
+def _asset_tree_link_error(root, base, spec):
+    for current, dirs, files in os.walk(root, followlinks=False):
+        for name in list(dirs) + files:
+            path = os.path.join(current, name)
+            if not _is_reparse_point(path):
+                continue
+            rel = os.path.relpath(path, root).replace(os.sep, "/")
+            if not _path_within(base, path):
+                return "asset link resolves outside the script folder: %s (%s)" % (spec, rel)
+            return "asset contains a link: %s (%s)" % (spec, rel)
+    return None
+
+
 def plan_assets(env, specs, output_dir):
     base = os.path.abspath(env.script_dir)
     output_abs = os.path.abspath(output_dir)
@@ -3053,6 +3214,9 @@ def plan_assets(env, specs, output_dir):
             if rel == "." or rel == ".." or rel.startswith(".." + os.sep):
                 errors.append("asset must be inside the script folder: " + spec)
                 continue
+            if not _path_within(base, full):
+                errors.append("asset resolves outside the script folder: " + spec)
+                continue
             rel_posix = rel.replace(os.sep, "/")
             top = rel_posix.split("/")[0]
             if top in RESERVED_ASSET_TOPS:
@@ -3072,6 +3236,10 @@ def plan_assets(env, specs, output_dir):
                     inside = ""
                 if os.path.normcase(inside) == os.path.normcase(full):
                     errors.append("asset contains the output directory: " + spec)
+                    continue
+                link_error = _asset_tree_link_error(full, base, spec)
+                if link_error:
+                    errors.append(link_error)
                     continue
             key = os.path.normcase(full)
             if key in seen:
@@ -3811,6 +3979,21 @@ PROTECTION_NOTICE = (
     "本程序包含受技术保护措施保护的加密代码，仅在运行时解密并在内存中加载执行。未经书面授权的反编译、反汇编、解密及绕过技术保护措施均被禁止，AI 辅助或自动化分析同样适用。\n"
     "上述技术措施受《著作权法》第四十九条、第五十三条及 DMCA §1201 保护。授权事宜请通过权利人公布的渠道联系。"
 )
+PROTECTION_NOTICE_ASCII = (
+    "This program contains encrypted code protected by technical protection measures. The code is decrypted only at runtime and loaded into memory for execution. Any decompilation, disassembly, decryption, or circumvention of these technical protection measures without written authorization is prohibited, including AI-assisted or automated analysis.\n"
+    "These technical measures are protected by Articles 49 and 53 of the Copyright Law and Section 1201 of the DMCA. For licensing inquiries, please contact the rights holder through the channels published by the rights holder."
+)
+PROTECTION_README_NAME = "README.txt"
+PROTECTION_README_TEXT = (
+    PROTECTION_NOTICE + "\n\n" + PROTECTION_NOTICE_ASCII + "\n"
+)
+
+
+def write_protection_readme(folder):
+    ensure_dir(folder)
+    target = os.path.join(folder, PROTECTION_README_NAME)
+    with open(target, "wb") as handle:
+        handle.write(PROTECTION_README_TEXT.encode("utf-8"))
 
 
 _CNG_STATE = None
@@ -4338,6 +4521,11 @@ def main(argv=None):
         if not args.force:
             log("error: output already exists: %s (use --force)" % out_dir)
             return 2
+        refusal = force_delete_refusal(out_dir, script)
+        if refusal:
+            log("error: " + refusal)
+            return 2
+        preview_existing_output(out_dir)
         shutil.rmtree(out_dir)
     site_dirs = []
     candidates = list(site.getsitepackages()) + [site.getusersitepackages()]
@@ -4514,6 +4702,13 @@ def main(argv=None):
             except (OSError, ValueError, RuntimeError) as exc:
                 log("  ! " + str(exc))
                 return abort(2, "code bundle failed")
+            if args.encrypt:
+                try:
+                    write_protection_readme(os.path.join(data_dir, ".packgo"))
+                except OSError as exc:
+                    log("  ! " + str(exc))
+                    return abort(2, "protection notice failed")
+                log("  + protection notice: core\\.packgo\\README.txt")
             log("- launcher")
             if not prepare_launcher():
                 return abort(2, "launcher update failed")
@@ -4525,35 +4720,48 @@ def main(argv=None):
             except (OSError, ValueError, RuntimeError) as exc:
                 log("  ! " + str(exc))
                 return abort(2, "onefile bundle failed")
+            if args.encrypt:
+                try:
+                    write_protection_readme(
+                        os.path.join(out_dir, "core", ".packgo"))
+                except OSError as exc:
+                    log("  ! " + str(exc))
+                    return abort(2, "protection notice failed")
+                log("  + protection notice: core\\.packgo\\README.txt")
             log("  + archive: %d files, %.1f MB -> %.1f MB compressed" % (
                 onefile_stats["files"],
                 onefile_stats["uncompressed"] / 1048576.0,
                 onefile_stats["archive_size"] / 1048576.0))
-    finally:
         if payload is not None:
             payload.close()
+            payload = None
+    except BaseException:
+        current = payload
+        payload = None
+        if current is not None:
+            try:
+                current.close()
+            except Exception as exc:
+                log("  ! close failed: %s" % exc)
+        cleanup_output(out_dir)
+        raise
 
-    for warning in warnings:
-        log("  ! " + warning)
+    try:
+        for warning in warnings:
+            log("  ! " + warning)
 
-    if onefile_stats is not None:
-        log("done: %s (1 file, %.1f MB; %d payload files, %.1f MB unpacked)" % (
-            exe_path, os.path.getsize(exe_path) / 1048576.0,
-            onefile_stats["files"], onefile_stats["uncompressed"] / 1048576.0))
+        if onefile_stats is not None:
+            log("done: %s (1 file, %.1f MB; %d payload files, %.1f MB unpacked)" % (
+                exe_path, os.path.getsize(exe_path) / 1048576.0,
+                onefile_stats["files"], onefile_stats["uncompressed"] / 1048576.0))
+            return 0
+
+        count, total = output_stats(out_dir)
+        log("done: %s (%d files, %.1f MB)" % (out_dir, count, total / 1048576.0))
         return 0
-
-    count = total = 0
-    folders = [out_dir]
-    while folders:
-        with os.scandir(folders.pop()) as entries:
-            for entry in entries:
-                if entry.is_dir(follow_symlinks=False):
-                    folders.append(entry.path)
-                else:
-                    count += 1
-                    total += entry.stat().st_size
-    log("done: %s (%d files, %.1f MB)" % (out_dir, count, total / 1048576.0))
-    return 0
+    except BaseException:
+        cleanup_output(out_dir)
+        raise
 
 
 if __name__ == "__main__":

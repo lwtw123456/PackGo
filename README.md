@@ -71,9 +71,9 @@ packgo <script.py> [options]
 | `--require-admin` | 未以管理员运行时经 UAC 提权重启，并传递原参数 |
 | `--single-instance` | 同一可执行文件只允许运行一个实例，重复启动时新进程立即退出 |
 | `--anti-vm` | 启动时检测虚拟机环境，命中后弹窗提示并退出 |
-| `--force` | 覆盖已存在的输出目录 |
-| `--onefile` | 把 `core` 压缩归档到 exe 末尾，只输出单个 `<name>.exe`；启动时解压到 `%TEMP%\PackGo-*`，退出后自动清理，支持 `--single-instance` 与 `multiprocessing` spawn |
-| `--encrypt` | 对打包的 Python 业务代码进行加密保护，写入 `core\.packgo\code.pak`，运行时在内存中加载；支持 onedir 与 `--onefile` |
+| `--force` | 覆盖已存在的输出目录；删除前会拒绝盘符根目录、用户目录、当前工作目录、入口脚本所在路径及 Python 运行时等危险目标，并打印待删除目录预览 |
+| `--onefile` | 把 `core` 压缩归档到 exe 末尾，只输出单个 `<name>.exe`（与 `--encrypt` 同用时额外生成 `core\.packgo\README.txt`）；启动时解压到 `%TEMP%\PackGo-*`，退出后自动清理，支持 `--single-instance` 与 `multiprocessing` spawn |
+| `--encrypt` | 对打包的 Python 业务代码进行加密保护，写入 `core\.packgo\code.pak`，并生成中英文保护提示 `core\.packgo\README.txt`，运行时在内存中加载；支持 onedir 与 `--onefile` |
 | `-v` / `--verbose` | 输出最终选中的解释器 |
 | `--help` / `--version` | 帮助 / 版本 |
 
@@ -94,8 +94,6 @@ packgo <script.py> [options]
 | `--pyqt5-minimal` / `--pyside2-minimal` / `--pyside6-minimal` / `--pyqt6-minimal` | 只保留实际 import 到的 Qt 模块、DLL 和插件 |
 | `--nicegui-minimal` / `--opencv-minimal` / `--onnxruntime-minimal` / `--scipy-minimal` / `--pywin32-minimal` | 按 import 闭包删掉用不到的组件 |
 
-`--strip` 删掉 `.dist-info` 后，`importlib.metadata.version()` 一类的元数据查询会失效；`*-minimal` 默认保留 `.dist-info`，与 `--strip` 同用时才删除。`*-minimal` 系列和 `--runtime-dlls` 依赖对 `.py` 的静态 import 分析，动态导入或运行时拼接路径加载的模块需要通过 `--assets` 或 `--runtime-dlls MODULES` 显式补充；入口脚本中的 `TYPE_CHECKING` 导入、捕获 `ImportError`/`ModuleNotFoundError` 的可选导入及非 Windows 平台分支不会作为硬依赖报错。
-
 ## 输出
 
 ```text
@@ -110,11 +108,7 @@ packgo <script.py> [options]
 
 `<name>.exe` 是启动器副本，`core` 是内容目录，入口脚本复制为 `core\main.py`。
 
-加 `--onefile` 时输出目录只有 `<name>.exe`：运行所需内容以压缩归档附在 exe 末尾，启动时解压到 `%TEMP%\PackGo-*` 后运行，应用退出后清理临时目录。单文件模式下 `sys._MEIPASS` 指向解压后的 `core`，`sys.frozen` 为 `True`。
-
-加 `--encrypt` 时，业务代码的 Python 模块被写入 `core\.packgo\code.pak`，运行时在内存中解密加载，明文不落盘；`site-packages\`、`.runtime\`、`Scripts\` 与 `--assets` 中显式指定的文件/目录保持明文，不写入 `code.pak`。启动器包含调试器检测，命中时输出保护提示。`--runtime-dlls` 与 `--encrypt` 同用时自动保留 `ctypes`。
-
-`multiprocessing` 的 spawn 工作进程复用当前解压目录。通过 `sys.executable` 独立重启同一单文件应用时，新实例使用自己的解压目录，启动器会在解压前离开继承的旧实例目录，避免阻塞旧实例清理。Python 应用的工作目录仍是各自的 `core`。若启动其他长期运行的外部程序，请显式指定解压目录之外的 `cwd`，以免占用临时目录。
+加 `--onefile` 时只输出 `<name>.exe`，运行所需内容压缩在 exe 末尾，启动时解压到临时目录并在退出后清理；与 `--encrypt` 同用时额外生成 `core\.packgo\README.txt`。
 
 ## 工作原理
 

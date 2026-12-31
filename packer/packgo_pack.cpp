@@ -22,7 +22,7 @@
 #include "packgo_icon.h"
 
 #ifndef PACKGO_PACK_VERSION
-#define PACKGO_PACK_VERSION "1.5.3"
+#define PACKGO_PACK_VERSION "1.5.4"
 #endif
 
 namespace {
@@ -342,7 +342,7 @@ int run_core(const std::wstring &python, const std::vector<std::wstring> &forwar
         while (remaining > 0) {
             DWORD chunk = static_cast<DWORD>(remaining > 65536 ? 65536 : remaining);
             DWORD written = 0;
-            if (!WriteFile(write_end, cursor, chunk, &written, nullptr)) {
+            if (!WriteFile(write_end, cursor, chunk, &written, nullptr) || written == 0) {
                 broken = true;
                 break;
             }
