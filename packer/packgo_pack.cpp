@@ -1,5 +1,5 @@
 // packgo_pack.cpp - 打包器命令行外壳：内嵌 packgo_pack.py 并交给 python 执行，
-// 同时负责写入 exe 图标与启动器标记资源。
+// 同时负责写入 exe 图标、版本信息与启动器标记资源。
 
 #ifndef UNICODE
 #define UNICODE
@@ -22,7 +22,7 @@
 #include "packgo_icon.h"
 
 #ifndef PACKGO_PACK_VERSION
-#define PACKGO_PACK_VERSION "1.5.4"
+#define PACKGO_PACK_VERSION "1.5.5"
 #endif
 
 namespace {
@@ -411,6 +411,133 @@ bool set_encrypted(const std::wstring &exe_path, std::wstring &message) {
     return set_marker_resource(exe_path, L"ENCRYPTED", L"encrypted", message);
 }
 
+constexpr WORD kResourceTypeVersion = 16;
+
+struct VersionResourceRef {
+    bool named = false;
+    WORD id = 0;
+    std::wstring name;
+    WORD language = 0;
+};
+
+BOOL CALLBACK collect_version_language(HMODULE, LPCWSTR, LPCWSTR, WORD language,
+                                       LONG_PTR param) {
+    reinterpret_cast<std::vector<WORD> *>(param)->push_back(language);
+    return TRUE;
+}
+
+BOOL CALLBACK collect_version_names(HMODULE module, LPCWSTR type, LPWSTR name,
+                                    LONG_PTR param) {
+    auto *refs = reinterpret_cast<std::vector<VersionResourceRef> *>(param);
+    VersionResourceRef base;
+    if (IS_INTRESOURCE(name)) {
+        base.named = false;
+        base.id = static_cast<WORD>(reinterpret_cast<uintptr_t>(name));
+    } else if (name != nullptr && *name != L'\0') {
+        base.named = true;
+        base.name = name;
+    } else {
+        return TRUE;
+    }
+    std::vector<WORD> languages;
+    EnumResourceLanguagesW(module, type, name, collect_version_language,
+                           reinterpret_cast<LONG_PTR>(&languages));
+    if (languages.empty()) languages.push_back(0);
+    for (WORD language : languages) {
+        VersionResourceRef ref = base;
+        ref.language = language;
+        refs->push_back(ref);
+    }
+    return TRUE;
+}
+
+bool read_version_blob(std::vector<unsigned char> &data, std::wstring &message) {
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    if (input == nullptr || input == INVALID_HANDLE_VALUE) {
+        message = L"cannot read version info resource from stdin";
+        return false;
+    }
+    data.clear();
+    unsigned char chunk[4096];
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(input, chunk, sizeof(chunk), &got, nullptr)) {
+            DWORD code = GetLastError();
+            if (code == ERROR_BROKEN_PIPE) break;
+            message = L"cannot read version info resource from stdin (error " +
+                      std::to_wstring(code) + L")";
+            return false;
+        }
+        if (got == 0) break;
+        if (data.size() + got > 0xFFFF) {
+            message = L"version info resource is too large";
+            return false;
+        }
+        data.insert(data.end(), chunk, chunk + got);
+    }
+    if (data.size() < 6) {
+        message = L"version info resource is empty";
+        return false;
+    }
+    return true;
+}
+
+bool set_version_info(const std::wstring &exe_path, WORD language,
+                      const std::vector<unsigned char> &data,
+                      std::wstring &message) {
+    HMODULE module = LoadLibraryExW(exe_path.c_str(), nullptr,
+                                    LOAD_LIBRARY_AS_DATAFILE);
+    if (module == nullptr) {
+        message = L"cannot open launcher for version info update (error " +
+                  std::to_wstring(GetLastError()) + L")";
+        return false;
+    }
+    std::vector<VersionResourceRef> existing;
+    EnumResourceNamesW(module, MAKEINTRESOURCEW(kResourceTypeVersion),
+                       collect_version_names,
+                       reinterpret_cast<LONG_PTR>(&existing));
+    FreeLibrary(module);
+
+    HANDLE update = BeginUpdateResourceW(exe_path.c_str(), FALSE);
+    if (update == nullptr) {
+        message = L"cannot open launcher for version info update (error " +
+                  std::to_wstring(GetLastError()) + L")";
+        return false;
+    }
+    bool ok = true;
+    DWORD code = 0;
+    for (const VersionResourceRef &ref : existing) {
+        LPCWSTR name = ref.named ? ref.name.c_str() : MAKEINTRESOURCEW(ref.id);
+        if (!UpdateResourceW(update, MAKEINTRESOURCEW(kResourceTypeVersion),
+                             name, ref.language, nullptr, 0)) {
+            code = GetLastError();
+            ok = false;
+            break;
+        }
+    }
+    if (ok) {
+        if (!UpdateResourceW(update, MAKEINTRESOURCEW(kResourceTypeVersion),
+                             MAKEINTRESOURCEW(1), language,
+                             const_cast<unsigned char *>(data.data()),
+                             static_cast<DWORD>(data.size()))) {
+            code = GetLastError();
+            ok = false;
+        }
+    }
+    if (!ok) {
+        EndUpdateResourceW(update, TRUE);
+        message = L"cannot write version info resource (error " +
+                  std::to_wstring(code) + L")";
+        return false;
+    }
+    if (!EndUpdateResourceW(update, FALSE)) {
+        message = L"cannot commit version info resource (error " +
+                  std::to_wstring(GetLastError()) + L")";
+        return false;
+    }
+    return true;
+}
+
 void print_usage() {
     printf("packgo %s\n", PACKGO_PACK_VERSION);
     printf("Build a self-contained PackGo project from a Python installation or venv.\n\n");
@@ -427,6 +554,7 @@ void print_usage() {
     printf("  --name <name>          project name (default: script stem)\n");
     printf("  --icon PATH            icon for the generated exe\n");
     printf("                         (.ico/.png/.jpg/.bmp/.tga/.gif); none if omitted\n");
+    printf("  --version-info PATH    fill PE VERSIONINFO from a JSON file\n");
     printf("  --require-admin        request administrator rights on startup\n");
     printf("                         (relaunch elevated through UAC if needed)\n");
     printf("  --single-instance      allow only one running instance of the exe\n");
@@ -531,6 +659,37 @@ int main() {
         }
         return 0;
     }
+    if (!raw.empty() && raw[0] == L"--set-version-info") {
+        if (raw.size() != 3) {
+            report_error(L"usage: packgo_pack.exe --set-version-info <exe> <language>");
+            return 2;
+        }
+        unsigned int language = 0;
+        bool valid_language = !raw[2].empty();
+        for (wchar_t c : raw[2]) {
+            if (c < L'0' || c > L'9') {
+                valid_language = false;
+                break;
+            }
+            language = language * 10 + static_cast<unsigned int>(c - L'0');
+            if (language > 0xFFFF) {
+                valid_language = false;
+                break;
+            }
+        }
+        if (!valid_language) {
+            report_error(L"invalid version info language");
+            return 2;
+        }
+        std::vector<unsigned char> data;
+        std::wstring message;
+        if (!read_version_blob(data, message) ||
+            !set_version_info(raw[1], static_cast<WORD>(language), data, message)) {
+            report_error(message);
+            return 1;
+        }
+        return 0;
+    }
 
     std::wstring forced;
     std::wstring script;
@@ -576,7 +735,8 @@ int main() {
             continue;
         }
         if (arg == L"--out" || arg == L"--name" ||
-            arg == L"--assets" || arg == L"--icon") {
+            arg == L"--assets" || arg == L"--icon" ||
+            arg == L"--version-info") {
             forward.push_back(arg);
             skip_as_script = true;
             continue;

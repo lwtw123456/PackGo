@@ -20,7 +20,7 @@ with patch.object(sys, 'path', [str(ROOT / 'packer')] + sys.path):
 
 
 EXPECTED_NOTICE_HASH = (
-    '333cf619c1b3e1d43e6a4a346b24535d40f9a7f7c5edb5f1e536bc753f06bfb3'
+    '544ae7883c92c405bcb64ec547a4b77ae586c3a756a291151b8b95c3293d9888'
 )
 
 
@@ -170,7 +170,7 @@ class BundleUnitTests(unittest.TestCase):
     def test_notice_literal_and_cng_digest(self):
         notice = packer.PROTECTION_NOTICE
         self.assertEqual(len(notice.split('\n')), 2)
-        self.assertEqual(len(notice.encode('utf-8')), 398)
+        self.assertEqual(len(notice.encode('utf-8')), 356)
         self.assertTrue(packer.PROTECTION_NOTICE_ASCII.startswith(
             'This program contains encrypted code protected by technical protection measures.'))
         self.assertEqual(
@@ -431,6 +431,15 @@ class EncryptIntegrationTests(unittest.TestCase):
         self.assertEqual(spawn.returncode, 0, spawn.stderr)
         spawn_out = decode_text(spawn.stdout).replace('\r\n', '\n')
         self.assertIn("SPAWN 0 ['child', '加密助手', None]", spawn_out)
+
+    def test_launcher_hides_native_crypto_and_cabinet_api_names(self):
+        launcher = (PACKER.parent / 'PackGo.exe').read_bytes()
+        for marker in ('bcrypt.dll', 'cabinet.dll', 'BCryptDecrypt',
+                       'BCryptOpenAlgorithmProvider', 'CreateDecompressor',
+                       'Decompress', 'CloseDecompressor', 'SHA256',
+                       'ChainingModeGCM', 'ObjectLength'):
+            self.assertNotIn(marker.encode('ascii'), launcher, marker)
+            self.assertNotIn(marker.encode('utf-16-le'), launcher, marker)
 
     def test_bootstrap_has_no_python_crypto_implementation(self):
         source = (ROOT / 'bootstrap' / 'packgo_entry.py').read_text(
@@ -742,7 +751,7 @@ class EncryptIntegrationTests(unittest.TestCase):
         out_text = out_bytes.decode('utf-8', 'replace').replace('\r\n', '\n')
         err_text = err_bytes.decode('utf-8', 'replace').replace('\r\n', '\n')
         notice_ascii = (
-            "This program contains encrypted code protected by technical protection measures. The code is decrypted only at runtime and loaded into memory for execution. Any decompilation, disassembly, decryption, or circumvention of these technical protection measures without written authorization is prohibited, including AI-assisted or automated analysis.\n"
+            "This program contains encrypted code protected by technical protection measures. The code is decrypted only at runtime and loaded into memory for execution. Any decompilation, disassembly, decryption, or circumvention of these technical protection measures without written authorization is prohibited.\n"
             "These technical measures are protected by Articles 49 and 53 of the Copyright Law and Section 1201 of the DMCA. For licensing inquiries, please contact the rights holder through the channels published by the rights holder.")
         self.assertEqual(out_text.count(notice_ascii), 1)
         self.assertNotIn(packer.PROTECTION_NOTICE, out_text)

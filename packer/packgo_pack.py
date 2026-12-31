@@ -87,6 +87,253 @@ def _set_marker(exe, helper, option):
         raise RuntimeError("%s update failed: %s" % (option, detail))
 
 
+def _version_key(name):
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def _version_text(name, value):
+    if not isinstance(value, str):
+        raise ValueError("%s must be a string" % name)
+    if "\x00" in value:
+        raise ValueError("%s must not contain NUL" % name)
+    try:
+        value.encode("utf-16le")
+    except UnicodeEncodeError:
+        raise ValueError("%s contains invalid Unicode" % name)
+    return value
+
+
+def _version_quad(name, value):
+    if isinstance(value, str):
+        text = value.strip()
+        parts = text.split(".")
+        if not text or len(parts) > 4 or any(
+                not part.isdigit() for part in parts):
+            raise ValueError("%s must be 1-4 dot-separated integers" % name)
+        numbers = [int(part, 10) for part in parts]
+    elif isinstance(value, (list, tuple)):
+        if not 1 <= len(value) <= 4:
+            raise ValueError("%s must contain 1-4 numbers" % name)
+        numbers = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise ValueError("%s must contain integers" % name)
+            numbers.append(item)
+    else:
+        raise ValueError("%s must be a version string or number list" % name)
+    for number in numbers:
+        if number < 0 or number > 0xFFFF:
+            raise ValueError("%s values must be between 0 and 65535" % name)
+    numbers.extend([0] * (4 - len(numbers)))
+    return tuple(numbers), ".".join(str(number) for number in numbers)
+
+
+def _version_uint(name, value, maximum=0xFFFFFFFF):
+    if isinstance(value, bool):
+        raise ValueError("%s must be an integer" % name)
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str):
+        text = value.strip()
+        try:
+            number = int(text, 16) if text.lower().startswith("0x") else int(text, 10)
+        except ValueError:
+            raise ValueError("%s must be an integer" % name)
+    else:
+        raise ValueError("%s must be an integer" % name)
+    if number < 0 or number > maximum:
+        raise ValueError("%s must be between 0 and %d" % (name, maximum))
+    return number
+
+
+def _version_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key: %s" % key)
+        result[key] = value
+    return result
+
+
+_VERSION_STRING_ORDER = (
+    ("companyname", "CompanyName"),
+    ("filedescription", "FileDescription"),
+    ("internalname", "InternalName"),
+    ("legalcopyright", "LegalCopyright"),
+    ("legaltrademarks", "LegalTrademarks"),
+    ("originalfilename", "OriginalFilename"),
+    ("privatebuild", "PrivateBuild"),
+    ("productname", "ProductName"),
+    ("specialbuild", "SpecialBuild"),
+    ("comments", "Comments"),
+)
+
+_VERSION_NUMERIC_FIELDS = (
+    ("fileflagsmask", "FileFlagsMask", 0xFFFFFFFF, 0x3F),
+    ("fileflags", "FileFlags", 0xFFFFFFFF, 0),
+    ("fileos", "FileOS", 0xFFFFFFFF, 0x00040004),
+    ("filetype", "FileType", 0xFFFFFFFF, 1),
+    ("filesubtype", "FileSubtype", 0xFFFFFFFF, 0),
+    ("language", "Language", 0xFFFF, 0x0409),
+    ("codepage", "CodePage", 0xFFFF, 0x04B0),
+)
+
+_VERSION_ALLOWED = {
+    "fileversion", "productversion", "strings",
+} | {item[0] for item in _VERSION_STRING_ORDER} | {
+    item[0] for item in _VERSION_NUMERIC_FIELDS}
+
+
+def _load_version_info(path):
+    with open(path, "r", encoding="utf-8-sig") as handle:
+        try:
+            raw = json.load(handle, object_pairs_hook=_version_pairs)
+        except json.JSONDecodeError as exc:
+            raise ValueError("invalid JSON: %s" % exc)
+    if not isinstance(raw, dict):
+        raise ValueError("version info JSON must be an object")
+    fields = {}
+    for key, value in raw.items():
+        if not isinstance(key, str):
+            raise ValueError("version info field names must be strings")
+        norm = _version_key(key)
+        if norm in fields:
+            raise ValueError("duplicate version info field: %s" % key)
+        if norm not in _VERSION_ALLOWED:
+            raise ValueError("unknown version info field: %s" % key)
+        fields[norm] = (key, value)
+
+    if "fileversion" in fields:
+        file_version, file_text = _version_quad(
+            "FileVersion", fields["fileversion"][1])
+    else:
+        file_version, file_text = (0, 0, 0, 0), None
+    if "productversion" in fields:
+        product_version, product_text = _version_quad(
+            "ProductVersion", fields["productversion"][1])
+    elif file_text is not None:
+        product_version, product_text = file_version, file_text
+    else:
+        product_version, product_text = (0, 0, 0, 0), None
+
+    strings = {}
+    for norm, canonical in _VERSION_STRING_ORDER:
+        if norm in fields:
+            strings[canonical] = _version_text(
+                canonical, fields[norm][1])
+    ordered = {}
+    for norm, canonical in _VERSION_STRING_ORDER:
+        if canonical in strings:
+            ordered[canonical] = strings[canonical]
+        if norm == "companyname" and file_text is not None:
+            ordered["FileVersion"] = file_text
+        if norm == "productname" and product_text is not None:
+            ordered["ProductVersion"] = product_text
+
+    if "strings" in fields:
+        extra = fields["strings"][1]
+        if not isinstance(extra, dict):
+            raise ValueError("Strings must be an object")
+        seen = {_version_key(key) for key in ordered}
+        for key, value in extra.items():
+            if not isinstance(key, str):
+                raise ValueError("Strings field names must be strings")
+            norm = _version_key(key)
+            if not norm:
+                raise ValueError("Strings field names must not be empty")
+            if norm in seen:
+                raise ValueError("duplicate version info field: %s" % key)
+            try:
+                key.encode("utf-16le")
+            except UnicodeEncodeError:
+                raise ValueError("Strings field name contains invalid Unicode")
+            text = _version_text("Strings.%s" % key, value)
+            seen.add(norm)
+            ordered[key] = text
+
+    result = {
+        "file_version": file_version,
+        "product_version": product_version,
+        "strings": list(ordered.items()),
+    }
+    for norm, canonical, maximum, default in _VERSION_NUMERIC_FIELDS:
+        if norm in fields:
+            result[norm] = _version_uint(
+                canonical, fields[norm][1], maximum)
+        else:
+            result[norm] = default
+    _build_version_info_resource(result)
+    return result
+
+
+def _version_block(key, wtype=0, value=b"", value_length=0, children=()):
+    block = bytearray(struct.pack("<HHH", 0, value_length, wtype))
+    block += key.encode("utf-16le") + b"\x00\x00"
+    block += b"\x00" * ((-len(block)) & 3)
+    block += value
+    for child in children:
+        block += b"\x00" * ((-len(block)) & 3)
+        block += child
+    if len(block) > 0xFFFF:
+        raise ValueError("version info resource is too large")
+    struct.pack_into("<H", block, 0, len(block))
+    return bytes(block)
+
+
+def _build_version_info_resource(info):
+    file_version = info["file_version"]
+    product_version = info["product_version"]
+    fixed = struct.pack(
+        "<13I", 0xFEEF04BD, 0x00010000,
+        (file_version[0] << 16) | file_version[1],
+        (file_version[2] << 16) | file_version[3],
+        (product_version[0] << 16) | product_version[1],
+        (product_version[2] << 16) | product_version[3],
+        info["fileflagsmask"], info["fileflags"], info["fileos"],
+        info["filetype"], info["filesubtype"], 0, 0)
+    children = []
+    string_blocks = []
+    for key, value in info["strings"]:
+        encoded = value.encode("utf-16le") + b"\x00\x00"
+        string_blocks.append(_version_block(
+            key, wtype=1, value=encoded, value_length=len(encoded) // 2))
+    if string_blocks:
+        table_key = "%04X%04X" % (info["language"], info["codepage"])
+        table = _version_block(table_key, wtype=1, children=string_blocks)
+        children.append(_version_block(
+            "StringFileInfo", wtype=1, children=(table,)))
+    translation = _version_block(
+        "Translation", wtype=0,
+        value=struct.pack("<HH", info["language"], info["codepage"]),
+        value_length=4)
+    children.append(_version_block(
+        "VarFileInfo", wtype=1, children=(translation,)))
+    return _version_block(
+        "VS_VERSION_INFO", wtype=0, value=fixed,
+        value_length=len(fixed), children=children)
+
+
+def _apply_version_info(exe, info, helper):
+    if not helper or not os.path.isfile(helper):
+        raise RuntimeError("packgo_pack.exe not found for --version-info")
+    blob = _build_version_info_resource(info)
+    command = [helper, "--set-version-info", exe, str(info["language"])]
+    try:
+        completed = subprocess.run(
+            command, input=blob, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False)
+    except OSError as exc:
+        raise RuntimeError("cannot run version info helper: %s" % exc)
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", "replace").strip()
+        if not detail:
+            detail = completed.stdout.decode("utf-8", "replace").strip()
+        if not detail:
+            detail = "helper exited with code %d" % completed.returncode
+        raise RuntimeError("version info update failed: %s" % detail)
+
+
 STRIP_TEST_DIRS = {"tests", "test", "testdata", "test_data", "tests_data",
                    "__tests__"}
 STRIP_DEV_DIRS = {"include", "headers", "docs", "examples", "samples",
@@ -3976,11 +4223,11 @@ CODE_ENTRY_HEADER = struct.Struct("<IQ")
 CODE_BUNDLE_REL = ".packgo/code.pak"
 
 PROTECTION_NOTICE = (
-    "本程序包含受技术保护措施保护的加密代码，仅在运行时解密并在内存中加载执行。未经书面授权的反编译、反汇编、解密及绕过技术保护措施均被禁止，AI 辅助或自动化分析同样适用。\n"
+    "本程序包含受技术保护措施保护的加密代码，仅在运行时解密并在内存中加载执行。未经书面授权的反编译、反汇编、解密及绕过技术保护措施均被禁止。\n"
     "上述技术措施受《著作权法》第四十九条、第五十三条及 DMCA §1201 保护。授权事宜请通过权利人公布的渠道联系。"
 )
 PROTECTION_NOTICE_ASCII = (
-    "This program contains encrypted code protected by technical protection measures. The code is decrypted only at runtime and loaded into memory for execution. Any decompilation, disassembly, decryption, or circumvention of these technical protection measures without written authorization is prohibited, including AI-assisted or automated analysis.\n"
+    "This program contains encrypted code protected by technical protection measures. The code is decrypted only at runtime and loaded into memory for execution. Any decompilation, disassembly, decryption, or circumvention of these technical protection measures without written authorization is prohibited.\n"
     "These technical measures are protected by Articles 49 and 53 of the Copyright Law and Section 1201 of the DMCA. For licensing inquiries, please contact the rights holder through the channels published by the rights holder."
 )
 PROTECTION_README_NAME = "README.txt"
@@ -4429,6 +4676,8 @@ def main(argv=None):
     parser.add_argument("--icon", default=None, metavar="PATH",
                         help="icon for the generated exe (.ico, .png, .jpg, "
                              ".bmp, .tga or .gif); no icon when omitted")
+    parser.add_argument("--version-info", default=None, metavar="PATH",
+                        help="fill PE VERSIONINFO from a JSON file")
     parser.add_argument("--force", action="store_true",
                         help="overwrite an existing output folder")
     parser.add_argument("--onefile", action="store_true",
@@ -4512,6 +4761,18 @@ def main(argv=None):
     if icon_path is not None and not os.path.isfile(icon_path):
         log("error: icon not found: %s" % icon_path)
         return 2
+    version_info_path = (os.path.abspath(args.version_info)
+                         if args.version_info else None)
+    version_info = None
+    if version_info_path is not None:
+        if not os.path.isfile(version_info_path):
+            log("error: version info not found: %s" % version_info_path)
+            return 2
+        try:
+            version_info = _load_version_info(version_info_path)
+        except (OSError, ValueError, UnicodeError) as exc:
+            log("error: invalid version info: %s" % exc)
+            return 2
 
     script = os.path.abspath(args.script)
     stem = os.path.splitext(os.path.basename(script))[0]
@@ -4585,6 +4846,9 @@ def main(argv=None):
             _apply_icon(exe_path, icon_path, helper)
             if icon_path is not None:
                 log("  + icon: %s" % icon_path)
+            if version_info is not None:
+                _apply_version_info(exe_path, version_info, helper)
+                log("  + version-info: %s" % version_info_path)
             if args.require_admin:
                 _set_marker(exe_path, helper, "require-admin")
                 log("  + require-admin: enabled")

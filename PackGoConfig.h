@@ -42,7 +42,7 @@ inline std::wstring RuntimeExeName()
 
 inline std::wstring VersionText()
 {
-    return L"PackGo 1.5.4";
+    return L"PackGo 1.5.5";
 }
 
 inline std::wstring CodePath()
@@ -66,11 +66,11 @@ namespace security
 {
 #pragma section(".text$a", read)
 __declspec(allocate(".text$a")) const char kProtectionNoticeAsciiText[] =
-    "This program contains encrypted code protected by technical protection measures. The code is decrypted only at runtime and loaded into memory for execution. Any decompilation, disassembly, decryption, or circumvention of these technical protection measures without written authorization is prohibited, including AI-assisted or automated analysis.\n"
+    "This program contains encrypted code protected by technical protection measures. The code is decrypted only at runtime and loaded into memory for execution. Any decompilation, disassembly, decryption, or circumvention of these technical protection measures without written authorization is prohibited.\n"
     "These technical measures are protected by Articles 49 and 53 of the Copyright Law and Section 1201 of the DMCA. For licensing inquiries, please contact the rights holder through the channels published by the rights holder.";
 #pragma section(".text$b", read)
 __declspec(allocate(".text$b")) const char kProtectionNoticeText[] =
-    u8"本程序包含受技术保护措施保护的加密代码，仅在运行时解密并在内存中加载执行。未经书面授权的反编译、反汇编、解密及绕过技术保护措施均被禁止，AI 辅助或自动化分析同样适用。\n"
+    u8"本程序包含受技术保护措施保护的加密代码，仅在运行时解密并在内存中加载执行。未经书面授权的反编译、反汇编、解密及绕过技术保护措施均被禁止。\n"
     u8"上述技术措施受《著作权法》第四十九条、第五十三条及 DMCA §1201 保护。授权事宜请通过权利人公布的渠道联系。";
 
 inline const char *ProtectionNotice()

@@ -68,6 +68,7 @@ packgo <script.py> [options]
 | `--out DIR` | 输出目录，默认是脚本同目录下的 `<脚本名>\` |
 | `--name NAME` | 项目名和 exe 名，默认脚本文件名 |
 | `--icon PATH` | exe 图标；支持 `.ico` 及 PNG/JPEG/BMP/TGA/GIF，不传则不带图标 |
+| `--version-info PATH` | 从 JSON 文件写入 exe 的 PE VERSIONINFO，字段见下方示例 |
 | `--require-admin` | 未以管理员运行时经 UAC 提权重启，并传递原参数 |
 | `--single-instance` | 同一可执行文件只允许运行一个实例，重复启动时新进程立即退出 |
 | `--anti-vm` | 启动时检测虚拟机环境，命中后弹窗提示并退出 |
@@ -76,6 +77,19 @@ packgo <script.py> [options]
 | `--encrypt` | 对打包的 Python 业务代码进行加密保护，写入 `core\.packgo\code.pak`，并生成中英文保护提示 `core\.packgo\README.txt`，运行时在内存中加载；支持 onedir 与 `--onefile` |
 | `-v` / `--verbose` | 输出最终选中的解释器 |
 | `--help` / `--version` | 帮助 / 版本 |
+
+`--version-info` 的 JSON 字段名不区分大小写，支持 snake_case：`FileVersion`、`ProductVersion`、`FileDescription`、`ProductName`、`CompanyName`、`OriginalFilename`、`InternalName`、`LegalCopyright`、`LegalTrademarks`、`Comments`、`PrivateBuild`、`SpecialBuild`、`FileFlags`、`FileFlagsMask`、`FileOS`、`FileType`、`FileSubtype`、`Language`、`CodePage`；自定义字符串放入 `Strings` 对象。
+
+```json
+{
+  "FileVersion": "1.0.0.0",
+  "FileDescription": "示例程序",
+  "ProductName": "示例程序",
+  "CompanyName": "Example",
+  "LegalCopyright": "Copyright (C) 2026 Example",
+  "OriginalFilename": "app.exe"
+}
+```
 
 **资源与入口**
 
@@ -113,7 +127,7 @@ packgo <script.py> [options]
 ## 工作原理
 
 - **启动器 `PackGo.exe`**：内嵌 `bootstrap/packgo_entry.py`。启动时检查部署目录、修正 `Scripts` 入口的解释器路径、补齐 `python*._pth`，按标记资源决定是否提权与检查单实例互斥体，加载 `core\.runtime\python3.dll`，以隔离模式通过 `Py_Main` 运行 `core\main.py`。单文件模式下先解压归档到临时目录并拉起应用子进程，子进程退出后清理临时目录。
-- **打包器 `packgo_pack.exe`**：内嵌 `packer/packgo_pack.py`。从入口脚本起用 `ast` 静态解析 import，复制业务代码、第三方库和运行时，按需裁剪并写入 exe 图标。
+- **打包器 `packgo_pack.exe`**：内嵌 `packer/packgo_pack.py`。从入口脚本起用 `ast` 静态解析 import，复制业务代码、第三方库和运行时，按需裁剪并写入 exe 图标与版本信息。
 - **`packgo` 命令**：`src\packgo\cli.py`，把参数转发给 `packgo_pack.exe`。
 
 ## 从源码打 wheel

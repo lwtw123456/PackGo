@@ -1207,6 +1207,22 @@ bool CreateOnefileTempDir(std::wstring &root)
     return false;
 }
 
+template <size_t N>
+void DecodeWideName(const wchar_t (&src)[N], wchar_t (&dst)[N])
+{
+    for (size_t i = 0; i < N; ++i)
+    {
+        dst[i] = (wchar_t)(src[i] ^ 0x5A);
+    }
+}
+
+void *ResolveExportByHash(HMODULE module, unsigned int target);
+
+static const wchar_t kEncCabinetDll[] = {
+    0x0039, 0x003b, 0x0038, 0x0033, 0x0034, 0x003f, 0x002e,
+    0x0074, 0x003e, 0x0036, 0x0036, 0x005a
+};
+
 struct OnefileDecompressor
 {
     typedef BOOL (WINAPI *CreateFn)(DWORD, void *, HANDLE *);
@@ -1225,15 +1241,18 @@ struct OnefileDecompressor
 
     bool Open(DWORD algorithm, std::wstring &error)
     {
-        module = ::LoadLibraryW(L"cabinet.dll");
+        wchar_t dll_name[sizeof(kEncCabinetDll) / sizeof(kEncCabinetDll[0])];
+        DecodeWideName(kEncCabinetDll, dll_name);
+        module = ::LoadLibraryW(dll_name);
+        SecureZeroMemory(dll_name, sizeof(dll_name));
         if (module == NULL)
         {
             error = L"无法加载 Windows 解压组件";
             return false;
         }
-        CreateFn fn_create = (CreateFn)::GetProcAddress(module, "CreateDecompressor");
-        fn_decompress = (DecompressFn)::GetProcAddress(module, "Decompress");
-        fn_close = (CloseFn)::GetProcAddress(module, "CloseDecompressor");
+        CreateFn fn_create = (CreateFn)ResolveExportByHash(module, 0x753D1F9Au);
+        fn_decompress = (DecompressFn)ResolveExportByHash(module, 0xCE5D464Au);
+        fn_close = (CloseFn)ResolveExportByHash(module, 0x548E5583u);
         if (fn_create == NULL || fn_decompress == NULL || fn_close == NULL)
         {
             error = L"Windows 解压组件接口不完整";
@@ -1652,80 +1671,20 @@ bool CngOk(NTSTATUS status)
     return status >= 0;
 }
 
-const unsigned int kCodeBundleAlgorithmXpressHuff = 4;
-const size_t kCodeBundleHeaderSize = 44;
-const size_t kCodeBundleTagSize = 16;
 const wchar_t kCodePtrEnv[] = L"PACKGO_CODE_PTR";
 const wchar_t kCodeSizeEnv[] = L"PACKGO_CODE_SIZE";
 const wchar_t kCodeEventEnv[] = L"PACKGO_CODE_EVENT";
 
-std::wstring CngError(const wchar_t *what, NTSTATUS status)
-{
-    wchar_t buffer[96];
-    swprintf_s(buffer, L"%s failed: 0x%08X", what,
-               (unsigned int)(status & 0xFFFFFFFF));
-    return std::wstring(buffer);
-}
-
-typedef NTSTATUS (WINAPI *FnCngOpenAlgorithmProvider)(BCRYPT_ALG_HANDLE *, LPCWSTR, LPCWSTR, ULONG);
-typedef NTSTATUS (WINAPI *FnCngGetProperty)(BCRYPT_HANDLE, LPCWSTR, PUCHAR, ULONG, ULONG *, ULONG);
-typedef NTSTATUS (WINAPI *FnCngSetProperty)(BCRYPT_HANDLE, LPCWSTR, PUCHAR, ULONG, ULONG);
-typedef NTSTATUS (WINAPI *FnCngCreateHash)(BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
-typedef NTSTATUS (WINAPI *FnCngHashData)(BCRYPT_HASH_HANDLE, PUCHAR, ULONG, ULONG);
-typedef NTSTATUS (WINAPI *FnCngFinishHash)(BCRYPT_HASH_HANDLE, PUCHAR, ULONG, ULONG);
-typedef NTSTATUS (WINAPI *FnCngDestroyHash)(BCRYPT_HASH_HANDLE);
-typedef NTSTATUS (WINAPI *FnCngCloseAlgorithmProvider)(BCRYPT_ALG_HANDLE, ULONG);
-typedef NTSTATUS (WINAPI *FnCngGenerateSymmetricKey)(BCRYPT_ALG_HANDLE, BCRYPT_KEY_HANDLE *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
-typedef NTSTATUS (WINAPI *FnCngDecrypt)(BCRYPT_KEY_HANDLE, PUCHAR, ULONG, VOID *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG *, ULONG);
-typedef NTSTATUS (WINAPI *FnCngDestroyKey)(BCRYPT_KEY_HANDLE);
 typedef NTSTATUS (WINAPI *FnCngGenRandom)(BCRYPT_ALG_HANDLE, PUCHAR, ULONG, ULONG);
 
 struct CngApi
 {
-    FnCngOpenAlgorithmProvider OpenAlgorithmProvider;
-    FnCngGetProperty GetProperty;
-    FnCngSetProperty SetProperty;
-    FnCngCreateHash CreateHash;
-    FnCngHashData HashData;
-    FnCngFinishHash FinishHash;
-    FnCngDestroyHash DestroyHash;
-    FnCngCloseAlgorithmProvider CloseAlgorithmProvider;
-    FnCngGenerateSymmetricKey GenerateSymmetricKey;
-    FnCngDecrypt Decrypt;
-    FnCngDestroyKey DestroyKey;
     FnCngGenRandom GenRandom;
 };
-
-template <size_t N>
-void DecodeWideName(const wchar_t (&src)[N], wchar_t (&dst)[N])
-{
-    for (size_t i = 0; i < N; ++i)
-    {
-        dst[i] = (wchar_t)(src[i] ^ 0x5A);
-    }
-}
 
 static const wchar_t kEncCngDll[] = {
     0x0038, 0x0039, 0x0028, 0x0023, 0x002a, 0x002e, 0x0074,
     0x003e, 0x0036, 0x0036, 0x005a
-};
-static const wchar_t kEncSha256[] = {
-    0x0009, 0x0012, 0x001b, 0x0068, 0x006f, 0x006c, 0x005a
-};
-static const wchar_t kEncAes[] = {
-    0x001b, 0x001f, 0x0009, 0x005a
-};
-static const wchar_t kEncChainingMode[] = {
-    0x0019, 0x0032, 0x003b, 0x0033, 0x0034, 0x0033, 0x0034,
-    0x003d, 0x0017, 0x0035, 0x003e, 0x003f, 0x005a
-};
-static const wchar_t kEncChainingModeGcm[] = {
-    0x0019, 0x0032, 0x003b, 0x0033, 0x0034, 0x0033, 0x0034,
-    0x003d, 0x0017, 0x0035, 0x003e, 0x003f, 0x001d, 0x0019, 0x0017, 0x005a
-};
-static const wchar_t kEncObjectLength[] = {
-    0x0015, 0x0038, 0x0030, 0x003f, 0x0039, 0x002e, 0x0016,
-    0x003f, 0x0034, 0x003d, 0x002e, 0x0032, 0x005a
 };
 
 unsigned int ExportNameHash(const char *name)
@@ -1797,30 +1756,8 @@ bool InitCngApi(CngApi *api)
     {
         return false;
     }
-    api->OpenAlgorithmProvider = (FnCngOpenAlgorithmProvider)ResolveExportByHash(module, 0xAD3B3E2Cu);
-    api->GetProperty = (FnCngGetProperty)ResolveExportByHash(module, 0x211E1E4Cu);
-    api->SetProperty = (FnCngSetProperty)ResolveExportByHash(module, 0x211E1E4Fu);
-    api->CreateHash = (FnCngCreateHash)ResolveExportByHash(module, 0x8105A138u);
-    api->HashData = (FnCngHashData)ResolveExportByHash(module, 0xE3122629u);
-    api->FinishHash = (FnCngFinishHash)ResolveExportByHash(module, 0xF825EA57u);
-    api->DestroyHash = (FnCngDestroyHash)ResolveExportByHash(module, 0x2616AE7Au);
-    api->CloseAlgorithmProvider = (FnCngCloseAlgorithmProvider)ResolveExportByHash(module, 0xF783037Bu);
-    api->GenerateSymmetricKey = (FnCngGenerateSymmetricKey)ResolveExportByHash(module, 0x6AC778EDu);
-    api->Decrypt = (FnCngDecrypt)ResolveExportByHash(module, 0x592029A4u);
-    api->DestroyKey = (FnCngDestroyKey)ResolveExportByHash(module, 0xD5E24588u);
     api->GenRandom = (FnCngGenRandom)ResolveExportByHash(module, 0x4AACE573u);
-    return api->OpenAlgorithmProvider != NULL &&
-           api->GetProperty != NULL &&
-           api->SetProperty != NULL &&
-           api->CreateHash != NULL &&
-           api->HashData != NULL &&
-           api->FinishHash != NULL &&
-           api->DestroyHash != NULL &&
-           api->CloseAlgorithmProvider != NULL &&
-           api->GenerateSymmetricKey != NULL &&
-           api->Decrypt != NULL &&
-           api->DestroyKey != NULL &&
-           api->GenRandom != NULL;
+    return api->GenRandom != NULL;
 }
 
 CngApi *GetCngApi()
@@ -1870,21 +1807,30 @@ struct GuardCodeBundleJob
     const std::vector<unsigned char> *raw = NULL;
     std::vector<unsigned char> *inner = NULL;
     std::vector<unsigned char> plain;
-    std::wstring error;
 };
 
 static thread_local GuardCodeBundleJob *g_guard_job = NULL;
 
-static const size_t kGuardVmDataSize = 1024;
-static const size_t kGuardVmStackSize = 32;
-static const size_t kGuardVmLocalCount = 16;
+static const size_t kGuardVmDataSize = 4096;
+static const size_t kGuardVmStackSize = 64;
+static const size_t kGuardVmLocalCount = 32;
+static const uint64_t kGuardRegionMask = 0xC0000000ULL;
+static const uint64_t kGuardRegionRaw = 0x40000000ULL;
+static const uint64_t kGuardRegionPlain = 0x80000000ULL;
+static const uint64_t kGuardRegionInner = 0xC0000000ULL;
 
 enum GuardVmOpcode : unsigned char
 {
     kGuardOpPush = 1,
     kGuardOpLoad = 2,
     kGuardOpStore = 3,
-    kGuardOpLd32 = 4,
+    kGuardOpLd8 = 4,
+    kGuardOpSt8 = 5,
+    kGuardOpSt16 = 6,
+    kGuardOpLd32 = 7,
+    kGuardOpSt32 = 8,
+    kGuardOpLd64 = 9,
+    kGuardOpSt64 = 10,
     kGuardOpAdd = 16,
     kGuardOpSub = 17,
     kGuardOpAnd = 18,
@@ -1906,8 +1852,8 @@ enum GuardVmOpcode : unsigned char
 struct GuardVmState
 {
     unsigned char data[kGuardVmDataSize];
-    uint32_t locals[kGuardVmLocalCount];
-    uint32_t stack[kGuardVmStackSize];
+    uint64_t locals[kGuardVmLocalCount];
+    uint64_t stack[kGuardVmStackSize];
     int sp;
 
     GuardVmState() : sp(0)
@@ -1917,7 +1863,7 @@ struct GuardVmState
         std::memset(stack, 0, sizeof(stack));
     }
 
-    bool Push(uint32_t value)
+    bool Push(uint64_t value)
     {
         if (sp >= (int)kGuardVmStackSize)
         {
@@ -1927,7 +1873,7 @@ struct GuardVmState
         return true;
     }
 
-    bool Pop(uint32_t &value)
+    bool Pop(uint64_t &value)
     {
         if (sp <= 0)
         {
@@ -1963,14 +1909,84 @@ struct GuardCodeCleanup
     }
 };
 
-static unsigned char *GuardVmPtr(GuardVmState *vm, uint32_t address,
-                                 size_t length)
+static bool GuardVmResolve(GuardVmState *vm, uint64_t address,
+                           uint64_t length, bool write, unsigned char **out)
 {
-    if (length > kGuardVmDataSize || (size_t)address > kGuardVmDataSize - length)
+    if (out == NULL)
+    {
+        return false;
+    }
+    *out = NULL;
+    if (address < (uint64_t)kGuardVmDataSize)
+    {
+        if (length > (uint64_t)kGuardVmDataSize - address)
+        {
+            return false;
+        }
+        *out = vm->data + (size_t)address;
+        return true;
+    }
+    GuardCodeBundleJob *job = g_guard_job;
+    if (job == NULL)
+    {
+        return false;
+    }
+    const uint64_t region = address & kGuardRegionMask;
+    const uint64_t offset = address & 0x3FFFFFFFULL;
+    const std::vector<unsigned char> *read_buffer = NULL;
+    std::vector<unsigned char> *write_buffer = NULL;
+    if (region == kGuardRegionRaw)
+    {
+        if (write)
+        {
+            return false;
+        }
+        read_buffer = job->raw;
+    }
+    else if (region == kGuardRegionPlain)
+    {
+        write_buffer = &job->plain;
+    }
+    else if (region == kGuardRegionInner)
+    {
+        write_buffer = job->inner;
+    }
+    else
+    {
+        return false;
+    }
+    if (read_buffer == NULL && write_buffer == NULL)
+    {
+        return false;
+    }
+    const std::vector<unsigned char> &buffer =
+        (read_buffer != NULL) ? *read_buffer : *write_buffer;
+    if (offset > (uint64_t)buffer.size() ||
+        length > (uint64_t)buffer.size() - offset)
+    {
+        return false;
+    }
+    if (length != 0 && buffer.empty())
+    {
+        return false;
+    }
+    if (!buffer.empty())
+    {
+        *out = (read_buffer != NULL)
+            ? const_cast<unsigned char *>(buffer.data()) + (size_t)offset
+            : write_buffer->data() + (size_t)offset;
+    }
+    return true;
+}
+
+static unsigned char *GuardVmNativePointer(GuardVmState *vm, uint64_t address)
+{
+    unsigned char *pointer = NULL;
+    if (!GuardVmResolve(vm, address, 0, false, &pointer))
     {
         return NULL;
     }
-    return vm->data + address;
+    return pointer;
 }
 
 static bool GuardVmReadU32(const unsigned char *code, size_t size, size_t &pos,
@@ -1988,101 +2004,26 @@ static bool GuardVmReadU32(const unsigned char *code, size_t size, size_t &pos,
     return true;
 }
 
-static bool GuardHashSha256(const unsigned char *data, ULONG length,
-                            unsigned char key[32])
+typedef uintptr_t (WINAPI *GuardNativeApi)(
+    uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+    uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+
+static uintptr_t GuardInvokeNative(void *function, const uintptr_t *args)
 {
-    std::memset(key, 0, 32);
-    CngApi *cng = GetCngApi();
-    if (cng == NULL)
-    {
-        return false;
-    }
-    wchar_t algorithm[sizeof(kEncSha256) / sizeof(kEncSha256[0])];
-    wchar_t object_name[sizeof(kEncObjectLength) / sizeof(kEncObjectLength[0])];
-    DecodeWideName(kEncSha256, algorithm);
-    DecodeWideName(kEncObjectLength, object_name);
-    BCRYPT_ALG_HANDLE alg = NULL;
-    BCRYPT_HASH_HANDLE hash = NULL;
-    std::vector<unsigned char> object;
-    bool ok = false;
-    NTSTATUS status = cng->OpenAlgorithmProvider(&alg, algorithm, NULL, 0);
-    if (CngOk(status))
-    {
-        DWORD object_length = 0;
-        DWORD result = 0;
-        status = cng->GetProperty(alg, object_name,
-                                  (PUCHAR)&object_length, sizeof(object_length),
-                                  &result, 0);
-        if (CngOk(status) && object_length > 0)
-        {
-            object.resize(object_length);
-            status = cng->CreateHash(alg, &hash, object.data(), object_length, NULL, 0, 0);
-            if (CngOk(status))
-            {
-                status = cng->HashData(hash, (PUCHAR)data, length, 0);
-                if (CngOk(status))
-                {
-                    status = cng->FinishHash(hash, key, 32, 0);
-                    ok = CngOk(status);
-                }
-            }
-        }
-    }
-    if (hash != NULL)
-    {
-        cng->DestroyHash(hash);
-    }
-    if (alg != NULL)
-    {
-        cng->CloseAlgorithmProvider(alg, 0);
-    }
-    SecureZeroMemory(algorithm, sizeof(algorithm));
-    SecureZeroMemory(object_name, sizeof(object_name));
-    if (!ok)
-    {
-        SecureZeroMemory(key, 32);
-    }
-    return ok;
+    GuardNativeApi api = (GuardNativeApi)function;
+    return api(args[0], args[1], args[2], args[3], args[4], args[5],
+               args[6], args[7], args[8], args[9], args[10], args[11]);
 }
 
-static intptr_t GuardSystemCall(GuardVmState *vm, int id,
-                                const uint32_t *args, int argc)
+static uintptr_t GuardSystemCall(GuardVmState *vm, int id,
+                                 const uint64_t *args, int argc)
 {
     GuardCodeBundleJob *job = g_guard_job;
     switch (id)
     {
     case 1:
         return (job != NULL && job->raw != NULL)
-            ? (intptr_t)job->raw->size() : 0;
-    case 2:
-    {
-        if (job == NULL || job->raw == NULL || argc < 3)
-        {
-            return 0;
-        }
-        const int32_t offset = (int32_t)args[1];
-        const int32_t length = (int32_t)args[3];
-        if (offset < 0 || length < 0)
-        {
-            return 0;
-        }
-        const size_t off = (size_t)offset;
-        const size_t len = (size_t)length;
-        if (off > job->raw->size() || len > job->raw->size() - off)
-        {
-            return 0;
-        }
-        unsigned char *dst = GuardVmPtr(vm, args[2], len);
-        if (dst == NULL)
-        {
-            return 0;
-        }
-        if (len != 0)
-        {
-            std::memcpy(dst, job->raw->data() + off, len);
-        }
-        return 1;
-    }
+            ? (uintptr_t)job->raw->size() : 0;
     case 3:
     {
         if (argc < 2)
@@ -2091,183 +2032,134 @@ static intptr_t GuardSystemCall(GuardVmState *vm, int id,
         }
         const char *notice = PACKGO_PROTECTION_NOTICE;
         const size_t length = std::strlen(notice);
-        const int32_t max_length = (int32_t)args[2];
-        if (length == 0 || max_length < 0 || length > (size_t)max_length)
+        if (length == 0 || length > args[2])
         {
             return 0;
         }
-        unsigned char *dst = GuardVmPtr(vm, args[1], length);
-        if (dst == NULL)
+        unsigned char *dst = NULL;
+        if (!GuardVmResolve(vm, args[1], length, true, &dst) || dst == NULL)
         {
             return 0;
         }
         std::memcpy(dst, notice, length);
-        return (intptr_t)length;
-    }
-    case 4:
-    {
-        if (job == NULL || argc < 3)
-        {
-            return 0;
-        }
-        const int32_t length = (int32_t)args[2];
-        if (length <= 0)
-        {
-            return 0;
-        }
-        const unsigned char *src = GuardVmPtr(vm, args[1], (size_t)length);
-        unsigned char *dst = GuardVmPtr(vm, args[3], 32);
-        if (src == NULL || dst == NULL)
-        {
-            return 0;
-        }
-        unsigned char key[32] = {};
-        if (!GuardHashSha256(src, (ULONG)length, key))
-        {
-            return 0;
-        }
-        std::memcpy(dst, key, sizeof(key));
-        SecureZeroMemory(key, sizeof(key));
-        return 1;
-    }
-    case 5:
-    {
-        if (job == NULL || job->raw == NULL || argc < 2)
-        {
-            return 0;
-        }
-        const unsigned char *key = GuardVmPtr(vm, args[1], 32);
-        if (key == NULL)
-        {
-            return 0;
-        }
-        const std::vector<unsigned char> &raw = *job->raw;
-        const unsigned int compressed_size = (unsigned int)args[2];
-        if (raw.size() < kCodeBundleHeaderSize + kCodeBundleTagSize ||
-            (size_t)compressed_size != raw.size() - kCodeBundleHeaderSize - kCodeBundleTagSize)
-        {
-            job->error = L"invalid encrypted code bundle size";
-            return 0;
-        }
-        CngApi *cng = GetCngApi();
-        if (cng == NULL)
-        {
-            job->error = L"code bundle cipher provider unavailable";
-            return 0;
-        }
-        BCRYPT_ALG_HANDLE alg = NULL;
-        BCRYPT_KEY_HANDLE hkey = NULL;
-        wchar_t cipher[sizeof(kEncAes) / sizeof(kEncAes[0])];
-        DecodeWideName(kEncAes, cipher);
-        NTSTATUS status = cng->OpenAlgorithmProvider(&alg, cipher, NULL, 0);
-        SecureZeroMemory(cipher, sizeof(cipher));
-        if (!CngOk(status))
-        {
-            job->error = CngError(L"code bundle cipher initialization", status);
-            return 0;
-        }
-        wchar_t chaining_name[sizeof(kEncChainingMode) / sizeof(kEncChainingMode[0])];
-        wchar_t chaining_mode[sizeof(kEncChainingModeGcm) / sizeof(kEncChainingModeGcm[0])];
-        DecodeWideName(kEncChainingMode, chaining_name);
-        DecodeWideName(kEncChainingModeGcm, chaining_mode);
-        status = cng->SetProperty(alg, chaining_name,
-                                  (PUCHAR)chaining_mode,
-                                  sizeof(chaining_mode), 0);
-        SecureZeroMemory(chaining_name, sizeof(chaining_name));
-        SecureZeroMemory(chaining_mode, sizeof(chaining_mode));
-        if (!CngOk(status))
-        {
-            job->error = CngError(L"code bundle chaining mode setup", status);
-            cng->CloseAlgorithmProvider(alg, 0);
-            return 0;
-        }
-        status = cng->GenerateSymmetricKey(alg, &hkey, NULL, 0, (PUCHAR)key, 32, 0);
-        if (!CngOk(status))
-        {
-            job->error = CngError(L"code bundle key setup", status);
-            cng->CloseAlgorithmProvider(alg, 0);
-            return 0;
-        }
-        job->plain.resize((size_t)compressed_size);
-        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO auth;
-        BCRYPT_INIT_AUTH_MODE_INFO(auth);
-        auth.pbNonce = (PUCHAR)(raw.data() + 16);
-        auth.cbNonce = 12;
-        auth.pbAuthData = (PUCHAR)raw.data();
-        auth.cbAuthData = (ULONG)kCodeBundleHeaderSize;
-        auth.pbTag = (PUCHAR)(raw.data() + kCodeBundleHeaderSize);
-        auth.cbTag = (ULONG)kCodeBundleTagSize;
-        ULONG got = 0;
-        const PUCHAR input = compressed_size
-            ? (PUCHAR)(raw.data() + kCodeBundleHeaderSize + kCodeBundleTagSize) : NULL;
-        status = cng->Decrypt(hkey, input, (ULONG)compressed_size, &auth,
-                              NULL, 0, job->plain.empty() ? NULL : job->plain.data(),
-                              (ULONG)job->plain.size(), &got, 0);
-        cng->DestroyKey(hkey);
-        cng->CloseAlgorithmProvider(alg, 0);
-        if (!CngOk(status))
-        {
-            job->error = CngError(L"code bundle decryption", status);
-            return 0;
-        }
-        if (got != compressed_size)
-        {
-            job->error = L"code bundle decrypt size mismatch";
-            return 0;
-        }
-        return 1;
+        return (uintptr_t)length;
     }
     case 6:
-        return (job != NULL) ? (intptr_t)job->plain.size() : 0;
+        return (job != NULL) ? (uintptr_t)job->plain.size() : 0;
     case 7:
     {
-        if (job == NULL || job->inner == NULL || argc < 2)
+        if (job == NULL || argc < 1 || args[1] > 0x80000000ULL)
         {
             return 0;
         }
-        const int algorithm = (int32_t)args[1];
-        const unsigned int expected_size = (unsigned int)args[2];
-        if (algorithm != (int)kCodeBundleAlgorithmXpressHuff)
+        try
         {
-            job->error = L"unsupported code bundle algorithm";
+            job->plain.resize((size_t)args[1]);
+        }
+        catch (...)
+        {
             return 0;
-        }
-        OnefileDecompressor decompressor;
-        std::wstring decompress_error;
-        if (!decompressor.Open((DWORD)algorithm, decompress_error))
-        {
-            job->error = decompress_error;
-            return 0;
-        }
-        if (expected_size == 0)
-        {
-            job->inner->clear();
-            return 1;
-        }
-        job->inner->resize((size_t)expected_size);
-        size_t written = 0;
-        if (!decompressor.Decompress(job->plain.data(), job->plain.size(),
-                                     job->inner->data(), job->inner->size(), written))
-        {
-            job->error = L"failed to decompress code bundle";
-            return 0;
-        }
-        if (written != job->inner->size())
-        {
-            job->inner->resize(written);
         }
         return 1;
     }
     case 8:
         return (job != NULL && job->inner != NULL)
-            ? (intptr_t)job->inner->size() : 0;
+            ? (uintptr_t)job->inner->size() : 0;
     case 9:
-        if (job == NULL || job->inner == NULL)
+    {
+        if (argc < 3)
         {
             return 0;
         }
-        *job->inner = job->plain;
+        const uint64_t length = args[3];
+        if (length == 0)
+        {
+            return 1;
+        }
+        unsigned char *dst = NULL;
+        unsigned char *src = NULL;
+        if (!GuardVmResolve(vm, args[1], length, true, &dst) ||
+            !GuardVmResolve(vm, args[2], length, false, &src) ||
+            dst == NULL || src == NULL)
+        {
+            return 0;
+        }
+        std::memmove(dst, src, (size_t)length);
         return 1;
+    }
+    case 10:
+    {
+        if (job == NULL || job->inner == NULL || argc < 1 ||
+            args[1] > 0x80000000ULL)
+        {
+            return 0;
+        }
+        try
+        {
+            job->inner->resize((size_t)args[1]);
+        }
+        catch (...)
+        {
+            return 0;
+        }
+        return 1;
+    }
+    case 11:
+    {
+        if (argc < 1)
+        {
+            return 0;
+        }
+        return (uintptr_t)GuardVmNativePointer(vm, args[1]);
+    }
+    case 12:
+    {
+        if (argc < 1)
+        {
+            return 0;
+        }
+        unsigned char *name = GuardVmNativePointer(vm, args[1]);
+        if (name == NULL)
+        {
+            return 0;
+        }
+        return (uintptr_t)::LoadLibraryW(reinterpret_cast<LPCWSTR>(name));
+    }
+    case 13:
+    {
+        if (argc < 2)
+        {
+            return 0;
+        }
+        return (uintptr_t)ResolveExportByHash(
+            (HMODULE)(uintptr_t)args[1], (unsigned int)args[2]);
+    }
+    case 14:
+    {
+        if (argc < 3)
+        {
+            return 0;
+        }
+        const int native_argc = (int)args[3];
+        if (args[1] == 0 || native_argc < 0 || native_argc > 12)
+        {
+            return 0;
+        }
+        unsigned char *raw_args = NULL;
+        if (!GuardVmResolve(vm, args[2], (uint64_t)native_argc * 8,
+                            false, &raw_args) ||
+            raw_args == NULL)
+        {
+            return 0;
+        }
+        uintptr_t native_args[12] = {};
+        for (int i = 0; i < native_argc; ++i)
+        {
+            std::memcpy(&native_args[i], raw_args + (size_t)i * 8,
+                        sizeof(uintptr_t));
+        }
+        return GuardInvokeNative((void *)(uintptr_t)args[1], native_args);
+    }
     default:
         return 0;
     }
@@ -2299,7 +2191,7 @@ static bool GuardVmRun(const unsigned char *encrypted_code, size_t size,
     int steps = 0;
     for (;;)
     {
-        if (++steps > 10000 || pc >= size)
+        if (++steps > 200000 || pc >= size)
         {
             return false;
         }
@@ -2335,7 +2227,7 @@ static bool GuardVmRun(const unsigned char *encrypted_code, size_t size,
                 return false;
             }
             const unsigned char slot = code[pc++];
-            uint32_t value = 0;
+            uint64_t value = 0;
             if (slot >= kGuardVmLocalCount || !vm.Pop(value))
             {
                 return false;
@@ -2343,20 +2235,57 @@ static bool GuardVmRun(const unsigned char *encrypted_code, size_t size,
             vm.locals[slot] = value;
             break;
         }
+        case kGuardOpLd8:
         case kGuardOpLd32:
+        case kGuardOpLd64:
         {
-            uint32_t address = 0;
-            if (!vm.Pop(address) || address > kGuardVmDataSize - 4)
+            uint64_t address = 0;
+            if (!vm.Pop(address))
             {
                 return false;
             }
-            const uint32_t value = (uint32_t)vm.data[address]
-                | ((uint32_t)vm.data[address + 1] << 8)
-                | ((uint32_t)vm.data[address + 2] << 16)
-                | ((uint32_t)vm.data[address + 3] << 24);
+            const size_t width = (opcode == kGuardOpLd8) ? 1
+                : ((opcode == kGuardOpLd32) ? 4 : 8);
+            unsigned char *pointer = NULL;
+            if (!GuardVmResolve(&vm, address, width, false, &pointer) ||
+                pointer == NULL)
+            {
+                return false;
+            }
+            uint64_t value = 0;
+            for (size_t i = 0; i < width; ++i)
+            {
+                value |= (uint64_t)pointer[i] << (8 * i);
+            }
             if (!vm.Push(value))
             {
                 return false;
+            }
+            break;
+        }
+        case kGuardOpSt8:
+        case kGuardOpSt16:
+        case kGuardOpSt32:
+        case kGuardOpSt64:
+        {
+            uint64_t value = 0;
+            uint64_t address = 0;
+            if (!vm.Pop(value) || !vm.Pop(address))
+            {
+                return false;
+            }
+            const size_t width = (opcode == kGuardOpSt8) ? 1
+                : ((opcode == kGuardOpSt16) ? 2
+                : ((opcode == kGuardOpSt32) ? 4 : 8));
+            unsigned char *pointer = NULL;
+            if (!GuardVmResolve(&vm, address, width, true, &pointer) ||
+                pointer == NULL)
+            {
+                return false;
+            }
+            for (size_t i = 0; i < width; ++i)
+            {
+                pointer[i] = (unsigned char)(value >> (8 * i));
             }
             break;
         }
@@ -2372,13 +2301,13 @@ static bool GuardVmRun(const unsigned char *encrypted_code, size_t size,
         case kGuardOpLt:
         case kGuardOpGt:
         {
-            uint32_t right = 0;
-            uint32_t left = 0;
+            uint64_t right = 0;
+            uint64_t left = 0;
             if (!vm.Pop(right) || !vm.Pop(left))
             {
                 return false;
             }
-            uint32_t value = 0;
+            uint64_t value = 0;
             switch (opcode)
             {
             case kGuardOpAdd: value = left + right; break;
@@ -2386,8 +2315,8 @@ static bool GuardVmRun(const unsigned char *encrypted_code, size_t size,
             case kGuardOpAnd: value = left & right; break;
             case kGuardOpOr: value = left | right; break;
             case kGuardOpXor: value = left ^ right; break;
-            case kGuardOpShl: value = (right >= 32) ? 0 : (left << right); break;
-            case kGuardOpShr: value = (right >= 32) ? 0 : (left >> right); break;
+            case kGuardOpShl: value = (right >= 64) ? 0 : (left << right); break;
+            case kGuardOpShr: value = (right >= 64) ? 0 : (left >> right); break;
             case kGuardOpEq: value = (left == right) ? 1 : 0; break;
             case kGuardOpNe: value = (left != right) ? 1 : 0; break;
             case kGuardOpLt: value = (left < right) ? 1 : 0; break;
@@ -2412,7 +2341,7 @@ static bool GuardVmRun(const unsigned char *encrypted_code, size_t size,
             bool take = true;
             if (opcode == kGuardOpJz || opcode == kGuardOpJnz)
             {
-                uint32_t condition = 0;
+                uint64_t condition = 0;
                 if (!vm.Pop(condition))
                 {
                     return false;
@@ -2442,15 +2371,15 @@ static bool GuardVmRun(const unsigned char *encrypted_code, size_t size,
             {
                 return false;
             }
-            uint32_t args[17] = {};
-            args[0] = (uint32_t)argc;
+            uint64_t args[17] = {};
+            args[0] = (uint64_t)argc;
             for (int i = 0; i < argc; ++i)
             {
                 args[i + 1] = vm.stack[vm.sp - argc + i];
             }
             vm.sp -= argc;
-            const intptr_t value = GuardSystemCall(&vm, id, args, argc);
-            if (!vm.Push((uint32_t)value))
+            const uint64_t value = GuardSystemCall(&vm, id, args, argc);
+            if (!vm.Push(value))
             {
                 return false;
             }
@@ -2458,12 +2387,12 @@ static bool GuardVmRun(const unsigned char *encrypted_code, size_t size,
         }
         case kGuardOpRet:
         {
-            uint32_t value = 0;
+            uint64_t value = 0;
             if (!vm.Pop(value))
             {
                 return false;
             }
-            result = (int32_t)value;
+            result = (int32_t)(uint32_t)value;
             return true;
         }
         default:
@@ -2520,11 +2449,7 @@ bool DecryptCodeBundlePayload(const std::vector<unsigned char> &raw,
     const bool ok = ran && result == 0;
     if (!ok)
     {
-        if (!job.error.empty())
-        {
-            error = job.error;
-        }
-        else if (!ran)
+        if (!ran)
         {
             error = L"cannot load encrypted code bundle";
         }
