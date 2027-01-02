@@ -20,9 +20,10 @@
 
 #include "pack_code.h"
 #include "packgo_icon.h"
+#include "pyd_deps_native.h"
 
 #ifndef PACKGO_PACK_VERSION
-#define PACKGO_PACK_VERSION "1.5.5"
+#define PACKGO_PACK_VERSION "1.6.0"
 #endif
 
 namespace {
@@ -482,6 +483,25 @@ bool read_version_blob(std::vector<unsigned char> &data, std::wstring &message) 
     return true;
 }
 
+bool read_stdin_text(std::string &text) {
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    if (input == nullptr || input == INVALID_HANDLE_VALUE) return false;
+    text.clear();
+    char chunk[4096];
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(input, chunk, sizeof(chunk), &got, nullptr)) {
+            DWORD code = GetLastError();
+            if (code == ERROR_BROKEN_PIPE) break;
+            return false;
+        }
+        if (got == 0) break;
+        if (text.size() + got > 16 * 1024 * 1024) return false;
+        text.append(chunk, got);
+    }
+    return true;
+}
+
 bool set_version_info(const std::wstring &exe_path, WORD language,
                       const std::vector<unsigned char> &data,
                       std::wstring &message) {
@@ -586,6 +606,11 @@ void print_usage() {
     printf("  --assets PATH[,PATH...]\n");
     printf("                         copy files/dirs/globs relative to the script\n");
     printf("                         directory into core; repeatable\n");
+    printf("  --include-module MODULE\n");
+    printf("                         treat MODULE as an unconditional import;\n");
+    printf("                         import name (pkg.sub), repeatable\n");
+    printf("  --analyse-pyd          analyse direct .pyd dependencies when no\n");
+    printf("                         sibling .py or .pyi is available\n");
     printf("  --scripts              copy pip console/gui entry points into\n");
     printf("                         core/Scripts (launcher self-heals shebang)\n\n");
     printf("environment:\n");
@@ -596,6 +621,28 @@ void print_usage() {
 
 int main() {
     std::vector<std::wstring> raw = arguments();
+    if (!raw.empty() && raw[0] == L"--pyd-deps") {
+        if (raw.size() != 2) {
+            report_error(L"usage: packgo_pack.exe --pyd-deps <module.pyd>");
+            return 2;
+        }
+        std::string static_index;
+        if (!read_stdin_text(static_index)) {
+            report_error(L"cannot read pyd analysis input");
+            return 1;
+        }
+        std::string path = wide_to_utf8(raw[1]);
+        char *result = pyd_deps_analyze(path.c_str(), static_index.c_str());
+        if (result == nullptr) {
+            report_error(L"pyd analysis failed");
+            return 1;
+        }
+        fwrite(result, 1, std::strlen(result), stdout);
+        fputc('\n', stdout);
+        fflush(stdout);
+        pyd_deps_free(result);
+        return 0;
+    }
     if (!raw.empty() && raw[0] == L"--set-icon") {
         if (raw.size() < 2 || raw.size() > 3) {
             report_error(L"usage: packgo_pack.exe --set-icon <exe> [icon]");
@@ -736,7 +783,7 @@ int main() {
         }
         if (arg == L"--out" || arg == L"--name" ||
             arg == L"--assets" || arg == L"--icon" ||
-            arg == L"--version-info") {
+            arg == L"--version-info" || arg == L"--include-module") {
             forward.push_back(arg);
             skip_as_script = true;
             continue;

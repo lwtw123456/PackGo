@@ -59,22 +59,28 @@ packgo --version
 ## 用法
 
 ```powershell
+packgo
+```
+
+不传参数直接运行 `packgo` 会打开图形界面。
+
+```powershell
 packgo <script.py> [options]
 ```
 
 | 参数 | 说明 |
 | --- | --- |
-| `--python PATH` | 运行时与依赖来源的 Python 解释器、安装目录或虚拟环境目录（venv/uv；可直接传 `.venv` 或 `.venv\Scripts\python.exe`）。默认依次用 `PACKGO_PYTHON`、PATH 上的 `python`、`.py` 文件关联的解释器。虚拟环境只需提供第三方依赖，解释器运行时与标准库自动取自其基础 Python 安装 |
+| `--python PATH` | 指定 Python 解释器、安装目录或虚拟环境（默认依次取 `PACKGO_PYTHON`、PATH、`.py` 关联） |
 | `--out DIR` | 输出目录，默认是脚本同目录下的 `<脚本名>\` |
 | `--name NAME` | 项目名和 exe 名，默认脚本文件名 |
-| `--icon PATH` | exe 图标；支持 `.ico` 及 PNG/JPEG/BMP/TGA/GIF，不传则不带图标 |
-| `--version-info PATH` | 从 JSON 文件写入 exe 的 PE VERSIONINFO，字段见下方示例 |
-| `--require-admin` | 未以管理员运行时经 UAC 提权重启，并传递原参数 |
-| `--single-instance` | 同一可执行文件只允许运行一个实例，重复启动时新进程立即退出 |
-| `--anti-vm` | 启动时检测虚拟机环境，命中后弹窗提示并退出 |
-| `--force` | 覆盖已存在的输出目录；删除前会拒绝盘符根目录、用户目录、当前工作目录、入口脚本所在路径及 Python 运行时等危险目标，并打印待删除目录预览 |
-| `--onefile` | 把 `core` 压缩归档到 exe 末尾，只输出单个 `<name>.exe`（与 `--encrypt` 同用时额外生成 `core\.packgo\README.txt`）；启动时解压到 `%TEMP%\PackGo-*`，退出后自动清理，支持 `--single-instance` 与 `multiprocessing` spawn |
-| `--encrypt` | 对打包的 Python 业务代码进行加密保护，写入 `core\.packgo\code.pak`，并生成中英文保护提示 `core\.packgo\README.txt`，运行时在内存中加载；支持 onedir 与 `--onefile` |
+| `--icon PATH` | exe 图标（`.ico`、PNG/JPEG/BMP/TGA/GIF） |
+| `--version-info PATH` | 从 JSON 文件写入 exe 的 PE 版本信息，字段见下方示例 |
+| `--require-admin` | 启动时请求管理员权限 |
+| `--single-instance` | 只允许运行一个实例 |
+| `--anti-vm` | 检测到虚拟机时提示并退出 |
+| `--force` | 覆盖已存在的输出目录（危险目标会被拒绝） |
+| `--onefile` | 只输出单个 exe，把 `core` 归档在 exe 内 |
+| `--encrypt` | 加密打包业务 Python 代码 |
 | `-v` / `--verbose` | 输出最终选中的解释器 |
 | `--help` / `--version` | 帮助 / 版本 |
 
@@ -96,6 +102,8 @@ packgo <script.py> [options]
 | 参数 | 说明 |
 | --- | --- |
 | `--assets PATH[,PATH...]` | 把文件、目录或 glob 复制进 `core`（相对脚本目录） |
+| `--include-module MODULE` | 按 import 名补充模块（支持 `pkg.sub`，可重复） |
+| `--analyse-pyd` | 无同名 `.py`/`.pyi` 时直接分析 `.pyd` 的依赖 |
 | `--scripts` | 把 pip 的 console/gui 入口复制到 `core\Scripts` |
 | `--flet-client` | 从 `~/.flet/client` 缓存打包 Flet 桌面客户端 |
 
@@ -103,7 +111,7 @@ packgo <script.py> [options]
 
 | 参数 | 说明 |
 | --- | --- |
-| `--runtime-dlls [MODULES]` | 按 import 图裁剪 `.runtime` 中的扩展模块；可追加逗号分隔的模块名（如 `ssl,sqlite3`）；使用 `--runtime-dlls=-tkinter` 显式排除第三方可选 Tk 依赖，入口、业务模块或 `--assets` 中的 Python 脚本导入 Tk 时拒绝排除 |
+| `--runtime-dlls [MODULES]` | 按 import 图裁剪 `.runtime` 中的扩展模块，可追加逗号分隔的模块名（如 `ssl,sqlite3`）；`-tkinter` 排除可选 Tk 依赖 |
 | `--strip` | 删除 `.dist-info`、测试/开发目录、头文件、`.pdb`、`.lib`、`.exp` |
 | `--pyqt5-minimal` / `--pyside2-minimal` / `--pyside6-minimal` / `--pyqt6-minimal` | 只保留实际 import 到的 Qt 模块、DLL 和插件 |
 | `--nicegui-minimal` / `--opencv-minimal` / `--onnxruntime-minimal` / `--scipy-minimal` / `--pywin32-minimal` | 按 import 闭包删掉用不到的组件 |
@@ -121,8 +129,6 @@ packgo <script.py> [options]
 ```
 
 `<name>.exe` 是启动器副本，`core` 是内容目录，入口脚本复制为 `core\main.py`。
-
-加 `--onefile` 时只输出 `<name>.exe`，运行所需内容压缩在 exe 末尾，启动时解压到临时目录并在退出后清理；与 `--encrypt` 同用时额外生成 `core\.packgo\README.txt`。
 
 ## 工作原理
 
@@ -144,14 +150,14 @@ python -m pip wheel . --no-deps --no-build-isolation -w dist
 PackGo\
 ├─ bootstrap\packgo_entry.py   启动逻辑（嵌入 PackGo.exe）
 ├─ core\                       示例内容目录：main.py、app\hello.py
-├─ packer\                     打包核心、C++ 外壳、图标写入、CMake 嵌入脚本
+├─ packer\                     打包核心、C++ 外壳、图标与版本信息写入、CMake 嵌入脚本
 ├─ src\packgo\                 Python 包与 CLI
 ├─ tools\                      嵌入 bootstrap、基准与矩阵测试脚本
 ├─ tests\                      unittest 单元测试
 ├─ samples\                    矩阵测试样例（frameworks / gui_matrix / matrix_app）
 ├─ docs\                       基准与测试矩阵文档及原始数据
 ├─ .github\workflows\          Windows 矩阵 CI
-├─ third_party\stb_image.h     图片解码（public domain）
+├─ third_party\                 stb_image、anti_debug、Zydis、NovaProtect 许可
 ├─ CMakeLists.txt / build.bat / pyproject.toml / setup.py / MANIFEST.in
 └─ LICENSE / README.md
 ```
@@ -164,4 +170,4 @@ PackGo\
 
 ## 许可
 
-MIT License，详见 [LICENSE](LICENSE)。第三方组件许可见 [third_party/LICENSE.NovaProtect](third_party/LICENSE.NovaProtect)。
+MIT License，详见 [LICENSE](LICENSE)。第三方组件许可见 [third_party/LICENSE.NovaProtect](third_party/LICENSE.NovaProtect) 与 [third_party/zydis/LICENSE](third_party/zydis/LICENSE)。

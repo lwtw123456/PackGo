@@ -1,4 +1,4 @@
-# cli.py - packgo 命令行入口：定位 packgo_pack.exe 并转发参数。
+# cli.py - packgo 命令行入口：无参数时打开 GUI，否则转发参数给 packgo_pack.exe。
 
 from __future__ import annotations
 
@@ -32,6 +32,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("packgo: this package currently supports Windows x64 only.",
               file=sys.stderr)
         return 2
+
+    if not args:
+        try:
+            from .gui import main as gui_main
+        except ImportError as exc:
+            print("packgo: tkinter is required to launch the GUI: %s" % exc,
+                  file=sys.stderr)
+            return 2
+        return gui_main(packer)
 
     return subprocess.call([str(packer), *args])
 

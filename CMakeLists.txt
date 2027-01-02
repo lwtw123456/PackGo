@@ -60,9 +60,13 @@ add_custom_command(
 	COMMENT "Embedding packer core")
 
 add_executable(packgo_pack packer/packgo_pack.cpp packer/packgo_icon.cpp
+	packer/pyd_deps_native.cpp third_party/zydis/Zydis.c
 	${PACK_CORE_HEADER})
 target_include_directories(packgo_pack PRIVATE ${CMAKE_CURRENT_BINARY_DIR}
-	${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party
+	${CMAKE_CURRENT_SOURCE_DIR}/third_party/zydis
+	${CMAKE_CURRENT_SOURCE_DIR}/packer)
+target_compile_definitions(packgo_pack PRIVATE ZYDIS_STATIC_BUILD)
 
 target_link_libraries(PackGo PRIVATE shell32 user32 ole32)
 target_link_libraries(packgo_pack PRIVATE shell32 user32 advapi32)

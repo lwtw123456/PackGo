@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import base64
 import csv
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +20,9 @@ import struct
 import subprocess
 import sys
 import sysconfig
+import tokenize
 import zipfile
+import zlib
 
 RUNTIME_EXTENSION_TRIGGERS = {
     "asyncio": ("_asyncio", "_overlapped", "select"),
@@ -2380,6 +2383,36 @@ def iter_py(directory):
             yield full, os.path.relpath(full, directory)
 
 
+def iter_business_sources(directory):
+    for current, dirs, files in os.walk(directory):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for name in files:
+            lower = name.lower()
+            if not (lower.endswith(".py") or lower.endswith(".pyd")):
+                continue
+            full = os.path.join(current, name)
+            yield full, os.path.relpath(full, directory)
+
+
+def business_source_identity(dotted, rel):
+    parts = rel.replace("\\", "/").split("/")
+    last = parts[-1]
+    lower = last.lower()
+    if lower.endswith(".py"):
+        stem = last[:-3]
+    elif lower.endswith(".pyd"):
+        stem = last[:-4].split(".", 1)[0]
+    else:
+        return None
+    is_package = stem == "__init__"
+    if is_package:
+        sub = ".".join(parts[:-1])
+    else:
+        sub = ".".join(parts[:-1] + [stem])
+    module_name = dotted + ("." + sub if sub else "")
+    return module_name, is_package
+
+
 class Dist(object):
 
     def __init__(self, name, version, site_root, info_dir):
@@ -2588,7 +2621,8 @@ def index_dists(site_dirs):
 
 
 class Environment(object):
-    def __init__(self, script_path, site_dirs, launcher):
+    def __init__(self, script_path, site_dirs, launcher, helper=None,
+                 analyse_pyd=False):
         self._directories = {}
         self._resolved = {}
         self._imports = {}
@@ -2596,6 +2630,8 @@ class Environment(object):
         self.script_dir = os.path.dirname(self.script)
         self.site_dirs = site_dirs
         self.launcher = launcher
+        self.helper = helper
+        self.analyse_pyd = analyse_pyd
         self.prefix = sys.prefix
         self.runtime_prefix = getattr(sys, "base_prefix", sys.prefix) or sys.prefix
         self.stdlib = sysconfig.get_paths().get("stdlib") or os.path.join(self.runtime_prefix, "Lib")
@@ -2655,10 +2691,13 @@ class Environment(object):
                 return None
             files, dirs = self._directory(parent)
         stem = os.path.normcase(parts[-1])
-        for ext in ('.py', '.pyw'):
-            if stem + ext in files:
-                return files[stem + ext]
         package = self._directory(dirs[stem])[0] if stem in dirs else {}
+        if '__init__.pyd' in package:
+            return package['__init__.pyd']
+        tagged_init = [v for k, v in package.items()
+                       if k.startswith('__init__.') and k.endswith('.pyd')]
+        if tagged_init:
+            return min(tagged_init)
         if '__init__.py' in package:
             return package['__init__.py']
         if stem + '.pyd' in files:
@@ -2666,6 +2705,9 @@ class Environment(object):
         tagged = [v for k, v in files.items() if k.endswith('.pyd') and k.startswith(stem + '.')]
         if tagged:
             return min(tagged)
+        for ext in ('.py', '.pyw'):
+            if stem + ext in files:
+                return files[stem + ext]
         return min((v for k, v in package.items() if k.endswith('.pyd')), default=None)
 
     def resolve(self, dotted):
@@ -2734,6 +2776,96 @@ class Environment(object):
         return dirs
 
 
+_PYD_STATIC_MODULE_INDEX_Z = (
+    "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"
+)
+
+_PYD_STATIC_SUBMODULES = None
+
+
+def _pyd_static_submodules():
+    global _PYD_STATIC_SUBMODULES
+    if _PYD_STATIC_SUBMODULES is None:
+        raw = zlib.decompress(base64.b64decode(_PYD_STATIC_MODULE_INDEX_Z))
+        _PYD_STATIC_SUBMODULES = set(raw.decode("utf-8").splitlines())
+    return _PYD_STATIC_SUBMODULES
+
+
 def module_package(module_name, is_package):
     return module_name if is_package else module_name.rpartition(".")[0]
 
@@ -2743,6 +2875,322 @@ def _is_tk_import(name):
 
 
 _UNKNOWN = object()
+_PYD_STATIC_INDEX_BYTES = None
+
+
+def _pyd_static_index_bytes():
+    global _PYD_STATIC_INDEX_BYTES
+    if _PYD_STATIC_INDEX_BYTES is None:
+        _PYD_STATIC_INDEX_BYTES = "\n".join(
+            sorted(_pyd_static_submodules())).encode("utf-8")
+    return _PYD_STATIC_INDEX_BYTES
+
+
+def _find_pyd_sibling(pyd_path, suffix):
+    base = os.path.basename(pyd_path)
+    if not base.lower().endswith(".pyd"):
+        return None
+    stem = base[:-4]
+    logical = stem.split(".", 1)[0]
+    names = []
+    if logical:
+        names.append(logical + suffix)
+    exact = stem + suffix
+    if exact not in names:
+        names.append(exact)
+    directory = os.path.dirname(os.path.abspath(pyd_path))
+    for name in names:
+        candidate = os.path.join(directory, name)
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _is_package_source(path):
+    name = os.path.basename(path).lower()
+    return (name in ("__init__.py", "__init__.pyw", "__init__.pyd")
+            or (name.startswith("__init__.") and name.endswith(".pyd")))
+
+
+def _pyd_resolve_relative(module_name, is_package, level, rest):
+    package = module_package(module_name, is_package)
+    if not package or level < 1:
+        return None
+    for _ in range(level - 1):
+        package = package.rpartition(".")[0]
+        if not package:
+            return None
+    return package + "." + rest if rest else package
+
+
+def _pyd_pyi_handler_catches_import_error(handler):
+    if handler.type is None:
+        return True
+    names = set()
+
+    def collect(node):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            names.add(node.attr)
+        elif isinstance(node, ast.Tuple):
+            for item in node.elts:
+                collect(item)
+
+    collect(handler.type)
+    if names & {"ImportError", "ModuleNotFoundError", "Exception",
+                "BaseException"}:
+        return True
+    return any(name.endswith(("ImportError", "ModuleNotFoundError"))
+               for name in names)
+
+
+def _pyd_pyi_handler_reraises(handler):
+    def contains_raise(node):
+        if isinstance(node, ast.Raise):
+            return True
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.Lambda)):
+            return False
+        return any(contains_raise(child)
+                   for child in ast.iter_child_nodes(node))
+
+    return contains_raise(handler)
+
+
+def _pyd_pyi_try_is_optional(node):
+    return any(_pyd_pyi_handler_catches_import_error(handler)
+               and not _pyd_pyi_handler_reraises(handler)
+               for handler in node.handlers)
+
+
+def _pyd_pyi_import_sites(tree):
+    sites = []
+    try_nodes = (ast.Try,)
+    if hasattr(ast, "TryStar"):
+        try_nodes = (ast.Try, ast.TryStar)
+
+    def add_import(statement, optional):
+        if isinstance(statement, ast.Import):
+            for alias in statement.names:
+                if alias.name != "__future__":
+                    sites.append({"name": alias.name, "fromlist": [],
+                                  "level": 0, "optional": optional})
+        elif isinstance(statement, ast.ImportFrom):
+            if statement.level == 0 and statement.module == "__future__":
+                return
+            sites.append({
+                "name": statement.module or "",
+                "fromlist": [alias.name for alias in statement.names],
+                "level": statement.level,
+                "optional": optional,
+            })
+
+    def visit_block(statements, optional):
+        for statement in statements:
+            visit_statement(statement, optional)
+
+    def visit_generic(node, optional):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.stmt):
+                visit_statement(child, optional)
+            else:
+                visit_generic(child, optional)
+
+    def visit_statement(statement, optional):
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            add_import(statement, optional)
+            return
+        if isinstance(statement, try_nodes):
+            inner_optional = optional or _pyd_pyi_try_is_optional(statement)
+            visit_block(statement.body, inner_optional)
+            for handler in statement.handlers:
+                visit_block(handler.body, optional)
+            visit_block(statement.orelse, optional)
+            visit_block(statement.finalbody, optional)
+            return
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            visit_block(statement.body, False)
+            return
+        if isinstance(statement, ast.ClassDef):
+            visit_block(statement.body, optional)
+            return
+        visit_generic(statement, optional)
+
+    visit_block(tree.body, False)
+    return sites
+
+
+def _pyd_pyi_import_details(env, stub_path, module_name, is_package,
+                            top_level_only=False):
+    try:
+        with tokenize.open(stub_path) as handle:
+            source = handle.read()
+        tree = ast.parse(source, filename=stub_path)
+    except (OSError, SyntaxError, UnicodeError) as exc:
+        log("  ! cannot parse %s, skipped" % stub_path)
+        return None
+
+    if top_level_only:
+        sites = []
+        for statement in tree.body:
+            if isinstance(statement, ast.Import):
+                for alias in statement.names:
+                    if alias.name != "__future__":
+                        sites.append({"name": alias.name, "fromlist": [],
+                                      "level": 0, "optional": False})
+            elif isinstance(statement, ast.ImportFrom):
+                if statement.level == 0 and statement.module == "__future__":
+                    continue
+                sites.append({
+                    "name": statement.module or "",
+                    "fromlist": [alias.name for alias in statement.names],
+                    "level": statement.level,
+                    "optional": False,
+                })
+    else:
+        sites = _pyd_pyi_import_sites(tree)
+
+    package_context = module_package(module_name, is_package)
+
+    def is_submodule(base, item):
+        full_name = base + "." + item
+        if full_name in _pyd_static_submodules():
+            return True
+        return env.resolve(full_name)[0] != "missing"
+
+    names = set()
+    optional = set()
+
+    def add_name(name, is_optional):
+        if not name or name.startswith("."):
+            return
+        if name in names:
+            if not is_optional:
+                optional.discard(name)
+            return
+        names.add(name)
+        if is_optional:
+            optional.add(name)
+
+    for site in sites:
+        level = site["level"]
+        module_value = site["name"]
+        fromlist = site["fromlist"]
+        is_optional = site["optional"]
+        relative = level > 0
+        if relative:
+            dots = "." * level
+            if package_context:
+                if module_value:
+                    resolved_base = _pyd_resolve_relative(
+                        module_name, is_package, level, module_value)
+                    if resolved_base:
+                        add_name(resolved_base, is_optional)
+                        for item in fromlist:
+                            if item != "*" and is_submodule(resolved_base, item):
+                                add_name(resolved_base + "." + item, is_optional)
+                else:
+                    for item in fromlist:
+                        if item == "*":
+                            continue
+                        resolved = _pyd_resolve_relative(
+                            module_name, is_package, level, item)
+                        add_name(resolved if resolved else dots + item, is_optional)
+            elif module_value:
+                add_name(dots + module_value, is_optional)
+            else:
+                for item in fromlist:
+                    if item != "*":
+                        add_name(dots + item, is_optional)
+        elif module_value:
+            add_name(module_value, is_optional)
+            for item in fromlist:
+                if item != "*" and is_submodule(module_value, item):
+                    add_name(module_value + "." + item, is_optional)
+    return names, optional
+
+
+def _analyze_pyd_native(env, pyd_path):
+    helper = getattr(env, "helper", None)
+    if not helper or not os.path.isfile(helper):
+        raise RuntimeError("packgo_pack.exe helper not available for .pyd analysis")
+    command = [helper, "--pyd-deps", os.path.abspath(pyd_path)]
+    try:
+        completed = subprocess.run(
+            command, input=_pyd_static_index_bytes(),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError as exc:
+        raise RuntimeError("cannot run .pyd analyzer: %s" % exc)
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(detail or "native analyzer exited with code %d"
+                           % completed.returncode)
+    try:
+        payload = json.loads(completed.stdout.decode("utf-8"))
+    except (UnicodeError, ValueError) as exc:
+        raise RuntimeError("native analyzer returned invalid JSON: %s" % exc)
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        error = (payload.get("error") if isinstance(payload, dict)
+                 else None) or "unknown native analyzer error"
+        raise ValueError(error)
+    analysis = payload.get("analysis")
+    if not isinstance(analysis, dict):
+        raise RuntimeError("native analyzer returned malformed analysis")
+    return analysis
+
+
+def _scan_native_pyd_details(env, pyd_path, module_name, is_package):
+    analysis = _analyze_pyd_native(env, pyd_path)
+    internal = set(analysis.get("modules") or ())
+    names = set()
+    optional = set()
+    for dep in analysis.get("dependencies") or ():
+        if not isinstance(dep, dict):
+            continue
+        name = dep.get("name") or ""
+        if not name:
+            continue
+        if name.startswith("."):
+            dots = len(name) - len(name.lstrip("."))
+            level = dep.get("level") or dots
+            resolved = _pyd_resolve_relative(
+                module_name, is_package, int(level), name.lstrip("."))
+            if not resolved:
+                continue
+            name = resolved
+        if name in internal:
+            continue
+        is_optional = bool(dep.get("optional"))
+        if name in names:
+            if not is_optional:
+                optional.discard(name)
+            continue
+        names.add(name)
+        if is_optional:
+            optional.add(name)
+    return names, optional
+
+
+def _scan_pyd_import_details(env, path, module_name, is_package,
+                             top_level_only):
+    sibling = _find_pyd_sibling(path, ".py")
+    if sibling is not None:
+        return scan_import_details(
+            env, sibling, module_name, is_package, top_level_only)
+    stub = _find_pyd_sibling(path, ".pyi")
+    if stub is not None:
+        details = _pyd_pyi_import_details(
+            env, stub, module_name, is_package, top_level_only)
+        return details if details is not None else (set(), set())
+    if getattr(env, "analyse_pyd", False):
+        try:
+            return _scan_native_pyd_details(env, path, module_name, is_package)
+        except Exception as exc:
+            log("  ! cannot analyse %s: %s" % (path, exc))
+            return set(), set()
+    return set(), set()
 
 
 def scan_imports(env, path, module_name, is_package, top_level_only=False):
@@ -2947,6 +3395,9 @@ def _catches_import_error(node):
 
 
 def _scan_imports(env, path, module_name, is_package, top_level_only):
+    if path.lower().endswith(".pyd"):
+        return _scan_pyd_import_details(
+            env, path, module_name, is_package, top_level_only)
     names = set()
     required_names = set()
     optional = set()
@@ -3196,7 +3647,23 @@ def split_runtime_spec(value):
             if item.strip().strip('"')]
 
 
-def discover_runtime_roots(env, main_script, extra_spec="", asset_sources=()):
+def parse_include_modules(values):
+    if isinstance(values, str):
+        values = [values]
+    modules = []
+    for value in values or ():
+        for item in str(value).split(","):
+            name = item.strip()
+            if not name or not all(part.isidentifier()
+                                   for part in name.split(".")):
+                raise ValueError("invalid include module name: %s" % item)
+            if name not in modules:
+                modules.append(name)
+    return modules
+
+
+def discover_runtime_roots(env, main_script, extra_spec="", asset_sources=(),
+                           include_modules=()):
     roots = set()
     errors = []
     queue = deque()
@@ -3232,6 +3699,10 @@ def discover_runtime_roots(env, main_script, extra_spec="", asset_sources=()):
 
     for name in scan_imports(env, main_script, "__main__", False):
         queue.append(name)
+    for name in include_modules:
+        parts = name.split(".")
+        for index in range(1, len(parts) + 1):
+            queue.append(".".join(parts[:index]))
 
     for path, rel in asset_sources:
         identity = _asset_module_identity(rel)
@@ -3268,13 +3739,20 @@ def discover_runtime_roots(env, main_script, extra_spec="", asset_sources=()):
         if lower.endswith(".pyd"):
             if kind == "stdlib":
                 roots.add(path)
+                continue
+            if path in seen_files:
+                continue
+            seen_files.add(path)
+            is_package = _is_package_source(path)
+            for name in scan_imports(env, path, dotted, is_package):
+                queue.append(name)
             continue
         if not lower.endswith(".py"):
             continue
         if path in seen_files:
             continue
         seen_files.add(path)
-        is_package = os.path.basename(path) == "__init__.py"
+        is_package = _is_package_source(path)
         top_level_only = kind == "stdlib"
         for name in scan_imports(env, path, dotted, is_package,
                                  top_level_only=top_level_only):
@@ -3690,6 +4168,12 @@ def scan_dist_imports(env, dist):
             names |= scan_imports(env, init, top, True, top_level_only=True)
         elif os.path.isfile(single):
             names |= scan_imports(env, single, top, False, top_level_only=True)
+        else:
+            module = env.probe(dist.site_root, [top])
+            if module is not None:
+                names |= scan_imports(
+                    env, module, top, _is_package_source(module),
+                    top_level_only=True)
     return names
 
 
@@ -3714,7 +4198,7 @@ def collect(env, payload, main_script, errors, dry_run=False,
             pyside6_minimal=False, pyqt6_minimal=False, nicegui_minimal=False,
             opencv_minimal=False, onnxruntime_minimal=False,
             scipy_minimal=False, pywin32_minimal=False, scripts=False,
-            output_dir=None):
+            output_dir=None, include_modules=()):
     env.needs_tk = False
     business_queue = []
     dist_queue = []
@@ -3739,6 +4223,12 @@ def collect(env, payload, main_script, errors, dry_run=False,
     warnings = []
     copied_scripts = set()
 
+    def enqueue_business(dotted, path):
+        if path in seen_business:
+            return
+        seen_business.add(path)
+        business_queue.append((dotted, path))
+
     def enqueue_module(dotted, strict=False):
         if _is_tk_import(dotted):
             env.needs_tk = True
@@ -3746,10 +4236,13 @@ def collect(env, payload, main_script, errors, dry_run=False,
         if kind in ("builtin", "stdlib"):
             return
         if kind == "business":
-            if path in seen_business:
-                return
-            seen_business.add(path)
-            business_queue.append((dotted, path))
+            parts = dotted.split(".")
+            for index in range(1, len(parts)):
+                parent = ".".join(parts[:index])
+                parent_kind, parent_path, _parent_root = env.resolve(parent)
+                if parent_kind == "business":
+                    enqueue_business(parent, parent_path)
+            enqueue_business(dotted, path)
             return
         if kind == "site":
             if dotted == "PyQt5" or dotted.startswith("PyQt5."):
@@ -3789,6 +4282,8 @@ def collect(env, payload, main_script, errors, dry_run=False,
         env, main_script, module_name, False)
     for name in sorted(entry_names):
         enqueue_module(name, strict=name not in entry_optional)
+    for name in include_modules:
+        enqueue_module(name, strict=True)
 
     while business_queue:
         dotted, source = business_queue.pop(0)
@@ -3796,18 +4291,16 @@ def collect(env, payload, main_script, errors, dry_run=False,
             if not copy_business(env, payload, source):
                 continue
         if os.path.isdir(source):
-            for full, rel in iter_py(source):
-                parts = rel[:-3].split(os.sep)
-                is_package = parts[-1] == "__init__"
-                if is_package:
-                    parts = parts[:-1]
-                    sub_name = dotted + ("." + ".".join(parts) if parts else "")
-                else:
-                    sub_name = dotted + "." + ".".join(parts)
+            for full, rel in iter_business_sources(source):
+                identity = business_source_identity(dotted, rel)
+                if identity is None:
+                    continue
+                sub_name, is_package = identity
                 for name in scan_imports(env, full, sub_name, is_package):
                     enqueue_module(name)
         else:
-            for name in scan_imports(env, source, dotted, False):
+            is_package = _is_package_source(source)
+            for name in scan_imports(env, source, dotted, is_package):
                 enqueue_module(name)
 
     while dist_queue:
@@ -4723,6 +5216,14 @@ def main(argv=None):
                         help="copy a file, directory or glob relative to the "
                              "script directory into core; repeatable and "
                              "comma-separated lists are accepted")
+    parser.add_argument("--include-module", action="append", default=[],
+                        metavar="MODULE",
+                        help="treat MODULE as an unconditional import of the "
+                             "entry script; import names such as pkg.sub are "
+                             "accepted; repeatable or comma-separated")
+    parser.add_argument("--analyse-pyd", action="store_true",
+                        help="analyse direct .pyd dependencies when no sibling "
+                             ".py or .pyi is available")
     parser.add_argument("--scripts", action="store_true",
                         help="copy pip console/gui entry points into "
                              "core/Scripts; the launcher rewrites their "
@@ -4737,6 +5238,12 @@ def main(argv=None):
                         help="show an error and exit when the generated exe "
                              "is started in a virtual machine")
     args = parser.parse_args(argv)
+
+    try:
+        include_modules = parse_include_modules(args.include_module)
+    except ValueError as exc:
+        log("error: " + str(exc))
+        return 2
 
     if not os.path.isfile(args.script):
         log("error: script not found: %s" % args.script)
@@ -4794,7 +5301,8 @@ def main(argv=None):
         if os.path.isdir(path) and path not in site_dirs:
             site_dirs.append(path)
 
-    env = Environment(script, site_dirs, launcher)
+    env = Environment(script, site_dirs, launcher, helper=helper,
+                      analyse_pyd=args.analyse_pyd)
     log("python  : %s (%s)" % (sys.executable, sys.version.split()[0]))
     log("script  : %s" % script)
     log("output  : %s" % out_dir)
@@ -4816,7 +5324,8 @@ def main(argv=None):
             onnxruntime_minimal=args.onnxruntime_minimal,
             scipy_minimal=args.scipy_minimal,
             pywin32_minimal=args.pywin32_minimal,
-            scripts=args.scripts, output_dir=out_dir)
+            scripts=args.scripts, output_dir=out_dir,
+            include_modules=include_modules)
     if errors:
         for item in errors:
             log("  ! " + item)
@@ -4889,7 +5398,8 @@ def main(argv=None):
                     os.path.basename(item).lower() == '_tkinter.pyd' for item in split_runtime_spec(extra))):
                 return abort(2, 'cannot exclude explicitly requested tkinter')
             roots, runtime_errors = discover_runtime_roots(
-                env, script, extra, asset_sources)
+                env, script, extra, asset_sources,
+                include_modules=include_modules)
             if runtime_errors:
                 for item in runtime_errors:
                     log("  ! " + item)
@@ -4923,7 +5433,8 @@ def main(argv=None):
                            onnxruntime_minimal=args.onnxruntime_minimal,
                            scipy_minimal=args.scipy_minimal,
                            pywin32_minimal=args.pywin32_minimal,
-                           scripts=args.scripts, output_dir=out_dir)
+                           scripts=args.scripts, output_dir=out_dir,
+                           include_modules=include_modules)
 
         flet_dist = env.by_name.get("flet")
         flet_desktop = env.by_name.get("flet-desktop")

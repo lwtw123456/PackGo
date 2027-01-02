@@ -1,5 +1,7 @@
 include LICENSE
 include third_party/LICENSE.NovaProtect
+include third_party/zydis/LICENSE
+include third_party/zydis/LICENSE.zycore
 include README.md
 include CMakeLists.txt
 include build.bat
@@ -7,5 +9,5 @@ include setup.cfg
 include setup.py
 recursive-include bootstrap *.py
 recursive-include packer *.cmake *.cpp *.h *.py
-recursive-include third_party *.h *.cpp
+recursive-include third_party *.h *.cpp *.c
 recursive-include tools *.py
